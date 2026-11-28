@@ -60,6 +60,7 @@ struct AppState {
     clipboard_gen: u64,
     selection_mode: bool,
     selected_ids: BTreeSet<Uuid>,
+    last_selected_id: Option<Uuid>,
 }
 
 impl Default for AppState {
@@ -77,6 +78,7 @@ impl Default for AppState {
             clipboard_gen: 0,
             selection_mode: false,
             selected_ids: BTreeSet::new(),
+            last_selected_id: None,
         }
     }
 }
@@ -1334,8 +1336,62 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                             } else {
                                 st.selected_ids.remove(&id);
                             }
+                            st.last_selected_id = Some(id);
                         }
                         update_selection_bar();
+                    })
+                },
+                on_modifier_select: {
+                    let state = state.clone();
+                    let active_rows = active_rows.clone();
+                    let refresh_ref = refresh_ref.clone();
+                    let update_selection_bar = update_selection_bar.clone();
+                    Rc::new(move |id: Uuid, shift: bool, ctrl: bool| {
+                        let rows: Vec<(Uuid, CardRow)> = active_rows.borrow().clone();
+                        let entered_sel = {
+                            let mut st = state.borrow_mut();
+                            let was_sel = st.selection_mode;
+                            st.selection_mode = true;
+                            if shift {
+                                let cur_idx = rows.iter().position(|(rid, _)| *rid == id);
+                                let anchor_idx = st
+                                    .last_selected_id
+                                    .and_then(|aid| rows.iter().position(|(rid, _)| *rid == aid))
+                                    .or(cur_idx);
+                                if !ctrl {
+                                    st.selected_ids.clear();
+                                }
+                                if let (Some(a), Some(b)) = (anchor_idx, cur_idx) {
+                                    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+                                    for (rid, _) in &rows[lo..=hi] {
+                                        st.selected_ids.insert(*rid);
+                                    }
+                                } else {
+                                    st.selected_ids.insert(id);
+                                }
+                            } else if was_sel {
+                                if st.selected_ids.contains(&id) {
+                                    st.selected_ids.remove(&id);
+                                } else {
+                                    st.selected_ids.insert(id);
+                                }
+                            } else {
+                                st.selected_ids.insert(id);
+                            }
+                            st.last_selected_id = Some(id);
+                            !was_sel
+                        };
+                        if entered_sel {
+                            if let Some(f) = refresh_ref.borrow().as_ref() {
+                                f();
+                            }
+                        } else {
+                            let selected_snapshot = state.borrow().selected_ids.clone();
+                            for (rid, row) in &rows {
+                                row.set_selected(selected_snapshot.contains(rid));
+                            }
+                            update_selection_bar();
+                        }
                     })
                 },
                 on_jump_card: {
@@ -2062,6 +2118,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 st.clipboard_gen += 1;
                 st.selection_mode = false;
                 st.selected_ids.clear();
+                st.last_selected_id = None;
             }
             win_c.clipboard().set_text("");
             clip_lbl.set_text("");
@@ -2560,22 +2617,97 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         }
     });
 
-    // Type-to-search: start typing anywhere (outside text inputs) to fuzzy search the deck
+    // Type-to-search & selection shortcuts
     let key_ctrl = gtk::EventControllerKey::new();
     key_ctrl.set_propagation_phase(gtk::PropagationPhase::Bubble);
     key_ctrl.connect_key_pressed({
         let win_c = win.clone();
         let state = state.clone();
+        let active_rows = active_rows.clone();
+        let refresh_ui = refresh_ui.clone();
+        let update_selection_bar = update_selection_bar.clone();
+        let sel_trash_btn = sel_trash_btn.clone();
+        let sel_purge_btn = sel_purge_btn.clone();
         let search_toggle = search_toggle.clone();
         let search_entry = search_entry.clone();
         move |_, keyval, _, modifiers| {
             if state.borrow().vault.is_none() {
                 return glib::Propagation::Proceed;
             }
-            if keyval == gdk::Key::Escape && search_toggle.is_active() {
-                search_entry.set_text("");
-                search_toggle.set_active(false);
+            if keyval == gdk::Key::Escape {
+                if search_toggle.is_active() {
+                    search_entry.set_text("");
+                    search_toggle.set_active(false);
+                    return glib::Propagation::Stop;
+                }
+                let was_sel = {
+                    let mut st = state.borrow_mut();
+                    if st.selection_mode {
+                        st.selection_mode = false;
+                        st.selected_ids.clear();
+                        st.last_selected_id = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if was_sel {
+                    if let Some(f) = refresh_ui.borrow().as_ref() {
+                        f();
+                    }
+                    return glib::Propagation::Stop;
+                }
+            }
+            let in_text_input = gtk::prelude::GtkWindowExt::focus(&win_c).is_some_and(|focus| {
+                focus.is::<gtk::Editable>()
+                    || focus.is::<gtk::TextView>()
+                    || focus.is::<gtk::Text>()
+            });
+            if in_text_input {
+                return glib::Propagation::Proceed;
+            }
+            if modifiers.contains(gdk::ModifierType::CONTROL_MASK)
+                && (keyval == gdk::Key::a || keyval == gdk::Key::A)
+            {
+                let rows: Vec<(Uuid, CardRow)> = active_rows.borrow().clone();
+                let entered_sel = {
+                    let mut st = state.borrow_mut();
+                    let was_sel = st.selection_mode;
+                    st.selection_mode = true;
+                    for (cid, _) in &rows {
+                        st.selected_ids.insert(*cid);
+                    }
+                    !was_sel
+                };
+                if entered_sel {
+                    if let Some(f) = refresh_ui.borrow().as_ref() {
+                        f();
+                    }
+                } else {
+                    for (_, row) in &rows {
+                        row.set_selected(true);
+                    }
+                    update_selection_bar();
+                }
                 return glib::Propagation::Stop;
+            }
+            if keyval == gdk::Key::Delete {
+                let (sel_mode, has_sel, is_trash) = {
+                    let st = state.borrow();
+                    (
+                        st.selection_mode,
+                        !st.selected_ids.is_empty(),
+                        st.filter == FilterKind::Trash,
+                    )
+                };
+                if sel_mode && has_sel {
+                    if is_trash {
+                        sel_purge_btn.emit_clicked();
+                    } else {
+                        sel_trash_btn.emit_clicked();
+                    }
+                    return glib::Propagation::Stop;
+                }
             }
             let blocked_mods = gdk::ModifierType::CONTROL_MASK
                 | gdk::ModifierType::ALT_MASK
@@ -2583,14 +2715,6 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 | gdk::ModifierType::META_MASK;
             if modifiers.intersects(blocked_mods) {
                 return glib::Propagation::Proceed;
-            }
-            if let Some(focus) = gtk::prelude::GtkWindowExt::focus(&win_c) {
-                if focus.is::<gtk::Editable>()
-                    || focus.is::<gtk::TextView>()
-                    || focus.is::<gtk::Text>()
-                {
-                    return glib::Propagation::Proceed;
-                }
             }
             if let Some(ch) = keyval.to_unicode() {
                 if !ch.is_control() {

@@ -2,8 +2,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use adw::prelude::*;
-use gtk::glib;
-use gtk::pango;
+use gtk::{gdk, glib, pango};
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use uuid::Uuid;
 use vault_core::{
@@ -24,6 +23,7 @@ pub struct CardCallbacks {
     pub on_toggle_trash: Rc<dyn Fn(Uuid, bool)>,
     pub on_purge_card: Rc<dyn Fn(Uuid)>,
     pub on_selection_toggled: Rc<dyn Fn(Uuid, bool)>,
+    pub on_modifier_select: Rc<dyn Fn(Uuid, bool, bool)>,
     pub on_jump_card: Rc<dyn Fn(String)>,
 }
 
@@ -756,6 +756,23 @@ impl CardRow {
             title_entry,
             check_btn: check_btn.clone(),
         };
+
+        {
+            let on_mod_sel = this.callbacks.on_modifier_select.clone();
+            let cid = this.card.borrow().id;
+            let click_ctrl = gtk::GestureClick::new();
+            click_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+            click_ctrl.connect_pressed(move |g, _, _, _| {
+                let mods = g.current_event_state();
+                let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                if ctrl || shift {
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    on_mod_sel(cid, shift, ctrl);
+                }
+            });
+            header_btn.add_controller(click_ctrl);
+        }
 
         {
             let this_c = this.clone_handle();

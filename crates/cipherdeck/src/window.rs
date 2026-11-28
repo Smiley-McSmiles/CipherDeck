@@ -1358,14 +1358,18 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                                     .last_selected_id
                                     .and_then(|aid| rows.iter().position(|(rid, _)| *rid == aid))
                                     .or(cur_idx);
-                                if !ctrl {
-                                    st.selected_ids.clear();
-                                }
+                                let target_was_selected = st.selected_ids.contains(&id);
                                 if let (Some(a), Some(b)) = (anchor_idx, cur_idx) {
                                     let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
                                     for (rid, _) in &rows[lo..=hi] {
-                                        st.selected_ids.insert(*rid);
+                                        if target_was_selected {
+                                            st.selected_ids.remove(rid);
+                                        } else {
+                                            st.selected_ids.insert(*rid);
+                                        }
                                     }
+                                } else if target_was_selected {
+                                    st.selected_ids.remove(&id);
                                 } else {
                                     st.selected_ids.insert(id);
                                 }

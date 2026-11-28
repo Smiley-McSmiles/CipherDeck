@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -757,27 +757,32 @@ impl CardRow {
             check_btn: check_btn.clone(),
         };
 
+        let last_click_mods = Rc::new(Cell::new(gdk::ModifierType::empty()));
         {
-            let on_mod_sel = this.callbacks.on_modifier_select.clone();
-            let cid = this.card.borrow().id;
+            let mods_press = last_click_mods.clone();
+            let mods_rel = last_click_mods.clone();
             let click_ctrl = gtk::GestureClick::new();
             click_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
             click_ctrl.connect_pressed(move |g, _, _, _| {
-                let mods = g.current_event_state();
-                let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
-                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
-                if ctrl || shift {
-                    g.set_state(gtk::EventSequenceState::Claimed);
-                    on_mod_sel(cid, shift, ctrl);
-                }
+                mods_press.set(g.current_event_state());
+            });
+            click_ctrl.connect_released(move |g, _, _, _| {
+                mods_rel.set(mods_rel.get() | g.current_event_state());
             });
             header_btn.add_controller(click_ctrl);
         }
 
         {
             let this_c = this.clone_handle();
+            let last_click_mods = last_click_mods.clone();
             header_btn.connect_clicked(move |_| {
-                if let Some(ref chk) = this_c.check_btn {
+                let mods = last_click_mods.replace(gdk::ModifierType::empty());
+                let ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+                let shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
+                if ctrl || shift {
+                    let cid = this_c.card.borrow().id;
+                    (this_c.callbacks.on_modifier_select)(cid, shift, ctrl);
+                } else if let Some(ref chk) = this_c.check_btn {
                     chk.set_active(!chk.is_active());
                 } else {
                     let next = !*this_c.expanded.borrow();

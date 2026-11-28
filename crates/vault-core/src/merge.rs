@@ -252,6 +252,15 @@ pub fn merge_vaults(
             .vault_name
             .merge_from(&src.vault.vault_name, opts.max_field_history);
 
+        // Merge purge tombstones (keep max HLC per card UUID)
+        for (card_id, purge_hlc) in &src.vault.purged_cards {
+            merged
+                .purged_cards
+                .entry(*card_id)
+                .and_modify(|existing| *existing = (*existing).max(*purge_hlc))
+                .or_insert(*purge_hlc);
+        }
+
         for card in src.vault.cards.values() {
             if let Some(existing) = merged.cards.get_mut(&card.id) {
                 let was_deleted = existing.is_deleted();
@@ -333,6 +342,33 @@ pub fn merge_vaults(
         let hlc = Hlc::tick(Some(merged.vault_name.hlc), merged.device_id);
         merged.vault_name = LwwField::new(name.to_string(), hlc, local_device_name);
     }
+
+    // Reconcile purge tombstones against merged cards
+    let mut surviving_purges = std::collections::BTreeMap::new();
+    for (card_id, purge_hlc) in merged.purged_cards {
+        if let Some(card) = merged.cards.get(&card_id) {
+            if purge_hlc >= card.max_hlc() {
+                if let Some(removed) = merged.cards.remove(&card_id) {
+                    changes.push(MergeChange {
+                        kind: MergeChangeKind::Deleted,
+                        card_id: removed.id,
+                        card_kind: removed.kind.value,
+                        title: removed.title.value,
+                        username: removed.username.value,
+                        folder: removed.folder.value,
+                        source_label: "Purge tombstone".into(),
+                        changed_fields: Vec::new(),
+                        details: "Permanently deleted by newer purge tombstone".into(),
+                    });
+                }
+                surviving_purges.insert(card_id, purge_hlc);
+            }
+            // Otherwise card.max_hlc() > purge_hlc: keep card and drop older tombstone.
+        } else {
+            surviving_purges.insert(card_id, purge_hlc);
+        }
+    }
+    merged.purged_cards = surviving_purges;
 
     merged.gc_blobs();
 

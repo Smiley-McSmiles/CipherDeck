@@ -246,10 +246,10 @@ pub fn present_sync_dialog(
                     username: cfg.username.trim().to_string(),
                     auth_token: cfg.auth_token.trim().to_string(),
                 }));
-                toasts.add_toast(adw::Toast::new("Sync config embedded in .cdeck"));
+                crate::window::show_toast(&toasts, "Sync config embedded in .cdeck");
             } else {
                 set_embedded_sync(None);
-                toasts.add_toast(adw::Toast::new("Embedded sync config removed from .cdeck"));
+                crate::window::show_toast(&toasts, "Embedded sync config removed from .cdeck");
             }
         }
     });
@@ -267,7 +267,7 @@ pub fn present_sync_dialog(
             let cfg = sync_cfg.borrow().clone();
             let password = sync_pw_row.text().to_string();
             if cfg.server_url.trim().is_empty() || cfg.username.trim().is_empty() || password.is_empty() {
-                toasts.add_toast(adw::Toast::new("Enter Server URL, Username, and Sync Password"));
+                crate::window::show_toast(&toasts, "Enter Server URL, Username, and Sync Password");
                 return;
             }
             login_row.set_sensitive(false);
@@ -293,13 +293,13 @@ pub fn present_sync_dialog(
                     token_row_c.set_text(&resp.token);
                     sync_pw_c.set_text("");
                     persist_cfg_c();
-                    toasts_c.add_toast(adw::Toast::new(&format!("Signed in as {}", resp.username)));
+                    crate::window::show_toast(&toasts_c, &format!("Signed in as {}", resp.username));
                     glib::ControlFlow::Break
                 }
                 Ok(Err(err)) => {
                     login_row_c.set_sensitive(true);
                     login_row_c.set_subtitle(&format!("Sign in failed: {err}"));
-                    toasts_c.add_toast(adw::Toast::new(&format!("Sign in failed: {err}")));
+                    crate::window::show_toast(&toasts_c, &format!("Sign in failed: {err}"));
                     glib::ControlFlow::Break
                 }
                 Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
@@ -324,7 +324,7 @@ pub fn present_sync_dialog(
             persist_cfg();
             let cfg = sync_cfg.borrow().clone();
             if !cfg.is_configured() {
-                toasts.add_toast(adw::Toast::new("Sign in or enter Server URL and Auth Token first"));
+                crate::window::show_toast(&toasts, "Sign in or enter Server URL and Auth Token first");
                 return;
             }
             browse_row.set_sensitive(false);
@@ -347,7 +347,7 @@ pub fn present_sync_dialog(
                     browse_row_c.set_sensitive(true);
                     browse_row_c.set_subtitle("List vaults in your account namespace and restore one");
                     if vaults.is_empty() {
-                        toasts_c.add_toast(adw::Toast::new("No vaults found on server for this account"));
+                        crate::window::show_toast(&toasts_c, "No vaults found on server for this account");
                         return glib::ControlFlow::Break;
                     }
                     present_vault_picker_dialog(
@@ -368,7 +368,7 @@ pub fn present_sync_dialog(
                 Ok(Err(err)) => {
                     browse_row_c.set_sensitive(true);
                     browse_row_c.set_subtitle(&format!("Failed: {err}"));
-                    toasts_c.add_toast(adw::Toast::new(&format!("Failed to list vaults: {err}")));
+                    crate::window::show_toast(&toasts_c, &format!("Failed to list vaults: {err}"));
                     glib::ControlFlow::Break
                 }
                 Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
@@ -410,7 +410,7 @@ pub fn present_sync_dialog(
             persist_cfg();
             let cfg = sync_cfg.borrow().clone();
             if cfg.server_url.trim().is_empty() {
-                toasts.add_toast(adw::Toast::new("Enter a Server URL first"));
+                crate::window::show_toast(&toasts, "Enter a Server URL first");
                 return;
             }
             let vault_id = resolve_vault_id(&cfg.vault_id, current_vault_path().as_deref());
@@ -451,13 +451,13 @@ pub fn present_sync_dialog(
                 Ok(Ok(msg)) => {
                     test_row_c.set_sensitive(true);
                     test_row_c.set_subtitle(&msg);
-                    toasts_c.add_toast(adw::Toast::new(&msg));
+                    crate::window::show_toast(&toasts_c, &msg);
                     glib::ControlFlow::Break
                 }
                 Ok(Err(err)) => {
                     test_row_c.set_sensitive(true);
                     test_row_c.set_subtitle(&format!("Failed: {err}"));
-                    toasts_c.add_toast(adw::Toast::new(&format!("Connection failed: {err}")));
+                    crate::window::show_toast(&toasts_c, &format!("Connection failed: {err}"));
                     glib::ControlFlow::Break
                 }
                 Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,

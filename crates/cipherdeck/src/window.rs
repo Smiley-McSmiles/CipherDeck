@@ -24,6 +24,12 @@ use crate::sync::{
 };
 use crate::sync_dialog::{present_sync_dialog, SyncDialogCallbacks};
 
+/// Displays a plain-text toast without Pango markup parsing so `&`, `<`, and `>`
+/// never trigger `Gtk-WARNING` markup errors or render an empty pill.
+pub(crate) fn show_toast(toasts: &adw::ToastOverlay, msg: &str) {
+    toasts.add_toast(adw::Toast::builder().title(msg).use_markup(false).build());
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterKind {
     All,
@@ -52,6 +58,8 @@ struct AppState {
     search: String,
     sort: SortKind,
     clipboard_gen: u64,
+    selection_mode: bool,
+    selected_ids: BTreeSet<Uuid>,
 }
 
 impl Default for AppState {
@@ -67,6 +75,8 @@ impl Default for AppState {
             search: String::new(),
             sort: SortKind::Modified,
             clipboard_gen: 0,
+            selection_mode: false,
+            selected_ids: BTreeSet::new(),
         }
     }
 }
@@ -281,6 +291,13 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         .build();
     hb.pack_end(&search_toggle);
 
+    let select_toggle = gtk::ToggleButton::builder()
+        .icon_name("selection-mode-symbolic")
+        .tooltip_text("Select Cards")
+        .visible(false)
+        .build();
+    hb.pack_end(&select_toggle);
+
     // Search bar + Roll-down Filter bar
     let search_bar = gtk::SearchBar::new();
     let search_entry = gtk::SearchEntry::builder()
@@ -460,6 +477,46 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     scroll.set_child(Some(&clamp));
     stack.add_named(&scroll, Some("vault"));
 
+    // Contextual Selection ActionBar
+    let selection_bar = gtk::ActionBar::new();
+    selection_bar.add_css_class("selection-bar");
+    selection_bar.set_revealed(false);
+
+    let sel_count_lbl = gtk::Label::new(Some("0 selected"));
+    sel_count_lbl.add_css_class("heading");
+    sel_count_lbl.add_css_class("numeric");
+    sel_count_lbl.set_margin_start(6);
+    selection_bar.pack_start(&sel_count_lbl);
+
+    let sel_all_btn = gtk::Button::with_label("Select All");
+    selection_bar.pack_start(&sel_all_btn);
+
+    let sel_clear_btn = gtk::Button::with_label("Clear");
+    sel_clear_btn.set_sensitive(false);
+    selection_bar.pack_start(&sel_clear_btn);
+
+    let sel_cancel_btn = gtk::Button::with_label("Cancel");
+    selection_bar.pack_start(&sel_cancel_btn);
+
+    let sel_trash_btn = gtk::Button::with_label("Move to Trash");
+    sel_trash_btn.add_css_class("destructive-action");
+    sel_trash_btn.set_sensitive(false);
+    selection_bar.pack_end(&sel_trash_btn);
+
+    let sel_restore_btn = gtk::Button::with_label("Restore");
+    sel_restore_btn.add_css_class("suggested-action");
+    sel_restore_btn.set_visible(false);
+    sel_restore_btn.set_sensitive(false);
+    selection_bar.pack_end(&sel_restore_btn);
+
+    let sel_purge_btn = gtk::Button::with_label("Delete Permanently");
+    sel_purge_btn.add_css_class("destructive-action");
+    sel_purge_btn.set_visible(false);
+    sel_purge_btn.set_sensitive(false);
+    selection_bar.pack_end(&sel_purge_btn);
+
+    toolbar.add_bottom_bar(&selection_bar);
+
     // Status bar
     let statusbar = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     statusbar.add_css_class("statusbar");
@@ -593,7 +650,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                         let _ = save_sync_config(&cfg);
                     }
                     update_sync_sb_c();
-                    toasts_c.add_toast(adw::Toast::new("Sync settings applied from vault"));
+                    show_toast(&toasts_c, "Sync settings applied from vault");
                 }
             });
         })
@@ -606,17 +663,17 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         let update_sync_sb = update_sync_sb.clone();
         let refresh_ui = refresh_ui.clone();
         let toasts = toasts.clone();
-        Rc::new(move |show_toast: bool, on_done: Option<Rc<dyn Fn()>>| {
+        Rc::new(move |notify: bool, on_done: Option<Rc<dyn Fn()>>| {
             if sync_in_flight.get() {
-                if show_toast {
-                    toasts.add_toast(adw::Toast::new("Sync already in progress"));
+                if notify {
+                    show_toast(&toasts, "Sync already in progress");
                 }
                 return;
             }
             let cfg = sync_cfg.borrow().clone();
             if !cfg.is_configured() {
-                if show_toast {
-                    toasts.add_toast(adw::Toast::new("Configure Server URL and Auth Token first"));
+                if notify {
+                    show_toast(&toasts, "Configure Server URL and Auth Token first");
                 }
                 return;
             }
@@ -631,14 +688,14 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 }
             };
             let Some(path) = vault_path else {
-                if show_toast {
-                    toasts.add_toast(adw::Toast::new("No .cdeck vault file available to back up"));
+                if notify {
+                    show_toast(&toasts, "No .cdeck vault file available to back up");
                 }
                 return;
             };
             if !path.is_file() {
-                if show_toast {
-                    toasts.add_toast(adw::Toast::new("Vault file not found on disk"));
+                if notify {
+                    show_toast(&toasts, "Vault file not found on disk");
                 }
                 return;
             }
@@ -701,27 +758,27 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                     }
                     match outcome.action {
                         SyncAction::MergedAndUploaded { changes_count } => {
-                            if show_toast || changes_count > 0 {
-                                toasts_c.add_toast(adw::Toast::new(&format!(
+                            if notify || changes_count > 0 {
+                                show_toast(&toasts_c, &format!(
                                     "Synced & merged '{}' ({changes_count} change(s), rev {})",
                                     outcome.meta.vault_id, outcome.meta.revision
-                                )));
+                                ));
                             }
                         }
                         SyncAction::AlreadyUpToDate => {
-                            if show_toast {
-                                toasts_c.add_toast(adw::Toast::new(&format!(
+                            if notify {
+                                show_toast(&toasts_c, &format!(
                                     "Already up to date ('{}' rev {})",
                                     outcome.meta.vault_id, outcome.meta.revision
-                                )));
+                                ));
                             }
                         }
                         SyncAction::UploadedInitial | SyncAction::UploadedLocal => {
-                            if show_toast {
-                                toasts_c.add_toast(adw::Toast::new(&format!(
+                            if notify {
+                                show_toast(&toasts_c, &format!(
                                     "Backed up '{}' (rev {})",
                                     outcome.meta.vault_id, outcome.meta.revision
-                                )));
+                                ));
                             }
                         }
                     }
@@ -738,7 +795,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                     if let Some(ref cb) = on_done {
                         cb();
                     }
-                    toasts_c.add_toast(adw::Toast::new(&format!("Backup failed: {err}")));
+                    show_toast(&toasts_c, &format!("Backup failed: {err}"));
                     glib::ControlFlow::Break
                 }
                 Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
@@ -793,7 +850,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 };
                 if let Some(vault) = st.vault.as_mut() {
                     if let Err(e) = save_vault_file(&path, vault, &creds, KdfParams::strong()) {
-                        toasts.add_toast(adw::Toast::new(&format!("Save failed: {e}")));
+                        show_toast(&toasts, &format!("Save failed: {e}"));
                         false
                     } else {
                         true
@@ -828,12 +885,43 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         })
     };
 
+    let update_selection_bar: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let selection_bar = selection_bar.clone();
+        let sel_count_lbl = sel_count_lbl.clone();
+        let sel_clear_btn = sel_clear_btn.clone();
+        let sel_trash_btn = sel_trash_btn.clone();
+        let sel_restore_btn = sel_restore_btn.clone();
+        let sel_purge_btn = sel_purge_btn.clone();
+        Rc::new(move || {
+            let st = state.borrow();
+            let has_vault = st.vault.is_some();
+            let sel_mode = has_vault && st.selection_mode;
+            let is_trash = st.filter == FilterKind::Trash;
+            let count = st.selected_ids.len();
+            drop(st);
+
+            selection_bar.set_revealed(sel_mode);
+            sel_count_lbl.set_text(&format!("{count} selected"));
+            sel_clear_btn.set_sensitive(count > 0);
+            sel_trash_btn.set_visible(!is_trash);
+            sel_trash_btn.set_sensitive(count > 0);
+            sel_restore_btn.set_visible(is_trash);
+            sel_restore_btn.set_sensitive(count > 0);
+            sel_purge_btn.set_visible(is_trash);
+            sel_purge_btn.set_sensitive(count > 0);
+        })
+    };
+
     {
         let state = state.clone();
         let stack = stack.clone();
         let card_list = card_list.clone();
         let title_widget = title_widget.clone();
         let lock_btn = lock_btn.clone();
+        let select_toggle_outer = select_toggle.clone();
+        let sel_all_btn_outer = sel_all_btn.clone();
+        let update_selection_bar = update_selection_bar.clone();
         let status_lbl = status_lbl.clone();
         let toasts = toasts.clone();
         let clip_lbl = clip_lbl.clone();
@@ -863,12 +951,19 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
             }
             let st = state.borrow();
             let Some(vault) = st.vault.as_ref() else {
+                let last_path = st.last_vault_path.clone();
+                drop(st);
                 stack.set_visible_child_name("welcome");
                 title_widget.set_title("CipherDeck");
                 lock_btn.set_visible(false);
+                select_toggle_outer.set_visible(false);
+                if select_toggle_outer.is_active() {
+                    select_toggle_outer.set_active(false);
+                }
                 search_toggle_outer.set_active(false);
                 filter_toggle_outer.set_active(false);
-                if let Some(last_path) = st.last_vault_path.as_ref() {
+                update_selection_bar();
+                if let Some(last_path) = last_path.as_ref() {
                     let fname = last_path
                         .file_name()
                         .and_then(|s| s.to_str())
@@ -889,9 +984,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 return;
             };
 
-            stack.set_visible_child_name("vault");
-            lock_btn.set_visible(true);
-
+            let vault_name = vault.vault_name.value.clone();
             let active_total = vault.active_cards().count();
             let login_count = vault
                 .active_cards()
@@ -901,10 +994,6 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 .active_cards()
                 .filter(|c| c.kind.value == CardKind::Note)
                 .count();
-            title_widget.set_title(&vault.vault_name.value);
-            title_widget.set_subtitle(&format!(
-                "{active_total} cards · {login_count} logins · {note_count} notes"
-            ));
 
             let sig_str = match st.sig_status {
                 Some(SignatureVerification::VerifiedTrusted) => "Ed25519 Verified",
@@ -912,11 +1001,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 Some(SignatureVerification::InvalidSignature) => "INVALID SIGNATURE",
                 _ => "Unsigned",
             };
-            status_lbl.set_text(&format!(
-                "Argon2id + AES-256-GCM / XChaCha20-Poly1305 · {sig_str}"
-            ));
 
-            // Update folder dropdown list
             let mut folders = BTreeSet::new();
             for c in vault.active_cards() {
                 if !c.folder.value.trim().is_empty() {
@@ -925,8 +1010,6 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
             }
             let mut folder_items = vec!["All Folders".to_string()];
             folder_items.extend(folders);
-            let refs: Vec<&str> = folder_items.iter().map(|s| s.as_str()).collect();
-            folder_drop.set_model(Some(&gtk::StringList::new(&refs)));
 
             let query = st.search.trim().to_string();
             let filter = st.filter;
@@ -1013,8 +1096,28 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 }
             }
             let visible: Vec<Card> = scored.into_iter().map(|(_, c)| c).collect();
+            let selection_mode = st.selection_mode;
+            let selected_ids = st.selected_ids.clone();
 
             drop(st);
+
+            stack.set_visible_child_name("vault");
+            lock_btn.set_visible(true);
+            select_toggle_outer.set_visible(true);
+            if select_toggle_outer.is_active() != selection_mode {
+                select_toggle_outer.set_active(selection_mode);
+            }
+            sel_all_btn_outer.set_sensitive(!visible.is_empty());
+            update_selection_bar();
+            title_widget.set_title(&vault_name);
+            title_widget.set_subtitle(&format!(
+                "{active_total} cards · {login_count} logins · {note_count} notes"
+            ));
+            status_lbl.set_text(&format!(
+                "Argon2id + AES-256-GCM / XChaCha20-Poly1305 · {sig_str}"
+            ));
+            let refs: Vec<&str> = folder_items.iter().map(|s| s.as_str()).collect();
+            folder_drop.set_model(Some(&gtk::StringList::new(&refs)));
 
             let cb = CardCallbacks {
                 on_copy_secret: {
@@ -1024,9 +1127,9 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                     let clip_lbl = clip_lbl.clone();
                     Rc::new(move |label, secret| {
                         win_ref.clipboard().set_text(&secret);
-                        toasts.add_toast(adw::Toast::new(&format!(
+                        show_toast(&toasts, &format!(
                             "{label} copied (clears in 20s)"
-                        )));
+                        ));
                         let gen = {
                             let mut st = state.borrow_mut();
                             st.clipboard_gen += 1;
@@ -1049,7 +1152,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                     let toasts = toasts.clone();
                     Rc::new(move |label, text| {
                         win_ref.clipboard().set_text(&text);
-                        toasts.add_toast(adw::Toast::new(&format!("{label} copied")));
+                        show_toast(&toasts, &format!("{label} copied"));
                     })
                 },
                 on_save_card: {
@@ -1065,7 +1168,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                             }
                         }
                         persist_vault();
-                        toasts.add_toast(adw::Toast::new("Card saved & encrypted"));
+                        show_toast(&toasts, "Card saved & encrypted");
                         if let Some(f) = refresh_ref.borrow().as_ref() {
                             f();
                         }
@@ -1153,14 +1256,86 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                             }
                         }
                         persist_vault();
-                        toasts.add_toast(adw::Toast::new(if to_trash {
+                        show_toast(&toasts, if to_trash {
                             "Moved to Trash"
                         } else {
                             "Restored from Trash"
-                        }));
+                        });
                         if let Some(f) = refresh_ref.borrow().as_ref() {
                             f();
                         }
+                    })
+                },
+                on_purge_card: {
+                    let win_ref = win_ref.clone();
+                    let state = state.clone();
+                    let persist_vault = persist_vault.clone();
+                    let refresh_ref = refresh_ref.clone();
+                    let toasts = toasts.clone();
+                    Rc::new(move |id: Uuid| {
+                        let card_title = {
+                            let st = state.borrow();
+                            st.vault
+                                .as_ref()
+                                .and_then(|v| v.cards.get(&id))
+                                .map(|c| {
+                                    let t = c.title.value.trim();
+                                    if t.is_empty() {
+                                        "(Untitled)".to_string()
+                                    } else {
+                                        t.to_string()
+                                    }
+                                })
+                                .unwrap_or_else(|| "this card".to_string())
+                        };
+                        let dlg = adw::AlertDialog::builder()
+                            .heading("Delete Permanently?")
+                            .body(&format!(
+                                "Permanently delete \"{card_title}\"? This cannot be undone and will remove it across synced devices."
+                            ))
+                            .build();
+                        dlg.add_response("cancel", "Cancel");
+                        dlg.add_response("purge", "Delete Permanently");
+                        dlg.set_response_appearance("purge", adw::ResponseAppearance::Destructive);
+                        dlg.set_default_response(Some("cancel"));
+
+                        let state = state.clone();
+                        let persist_vault = persist_vault.clone();
+                        let refresh_ref = refresh_ref.clone();
+                        let toasts = toasts.clone();
+                        dlg.choose(&win_ref, gio::Cancellable::NONE, move |resp| {
+                            if resp == "purge" {
+                                let purged = {
+                                    let mut st = state.borrow_mut();
+                                    st.selected_ids.remove(&id);
+                                    st.vault
+                                        .as_mut()
+                                        .is_some_and(|v| v.purge_card(id))
+                                };
+                                if purged {
+                                    persist_vault();
+                                    show_toast(&toasts, "Card permanently deleted");
+                                    if let Some(f) = refresh_ref.borrow().as_ref() {
+                                        f();
+                                    }
+                                }
+                            }
+                        });
+                    })
+                },
+                on_selection_toggled: {
+                    let state = state.clone();
+                    let update_selection_bar = update_selection_bar.clone();
+                    Rc::new(move |id: Uuid, selected: bool| {
+                        {
+                            let mut st = state.borrow_mut();
+                            if selected {
+                                st.selected_ids.insert(id);
+                            } else {
+                                st.selected_ids.remove(&id);
+                            }
+                        }
+                        update_selection_bar();
                     })
                 },
                 on_jump_card: {
@@ -1182,7 +1357,8 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
             let expand_target = pending_expand_id.borrow_mut().take();
             for card in visible {
                 let cid = card.id;
-                let row = CardRow::new(card, cb.clone());
+                let is_sel = selected_ids.contains(&cid);
+                let row = CardRow::new(card, cb.clone(), selection_mode, is_sel);
                 card_list.append(&row.row);
                 let should_expand = expand_target == Some(cid);
                 if should_expand {
@@ -1202,6 +1378,212 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         *refresh_ui.borrow_mut() = Some(fn_rc.clone());
         fn_rc();
     }
+
+    // Multi-selection mode & ActionBar wiring
+    select_toggle.connect_toggled({
+        let state = state.clone();
+        let refresh_ui = refresh_ui.clone();
+        move |b| {
+            let active = b.is_active();
+            let changed = {
+                let mut st = state.borrow_mut();
+                if st.selection_mode == active {
+                    false
+                } else {
+                    st.selection_mode = active;
+                    if !active {
+                        st.selected_ids.clear();
+                    }
+                    true
+                }
+            };
+            if changed {
+                if let Some(f) = refresh_ui.borrow().as_ref() {
+                    f();
+                }
+            }
+        }
+    });
+
+    sel_all_btn.connect_clicked({
+        let state = state.clone();
+        let active_rows = active_rows.clone();
+        let update_selection_bar = update_selection_bar.clone();
+        move |_| {
+            let rows: Vec<(Uuid, CardRow)> = active_rows.borrow().clone();
+            {
+                let mut st = state.borrow_mut();
+                for (cid, _) in &rows {
+                    st.selected_ids.insert(*cid);
+                }
+            }
+            for (_, row) in &rows {
+                row.set_selected(true);
+            }
+            update_selection_bar();
+        }
+    });
+
+    sel_clear_btn.connect_clicked({
+        let state = state.clone();
+        let active_rows = active_rows.clone();
+        let update_selection_bar = update_selection_bar.clone();
+        move |_| {
+            state.borrow_mut().selected_ids.clear();
+            let rows: Vec<(Uuid, CardRow)> = active_rows.borrow().clone();
+            for (_, row) in &rows {
+                row.set_selected(false);
+            }
+            update_selection_bar();
+        }
+    });
+
+    sel_cancel_btn.connect_clicked({
+        let select_toggle = select_toggle.clone();
+        move |_| {
+            select_toggle.set_active(false);
+        }
+    });
+
+    sel_trash_btn.connect_clicked({
+        let state = state.clone();
+        let persist_vault = persist_vault.clone();
+        let refresh_ui = refresh_ui.clone();
+        let toasts = toasts.clone();
+        move |_| {
+            let moved = {
+                let mut st = state.borrow_mut();
+                let ids: Vec<Uuid> = st.selected_ids.iter().copied().collect();
+                let mut count = 0usize;
+                if let Some(v) = st.vault.as_mut() {
+                    let dev_id = v.device_id;
+                    for id in ids {
+                        if let Some(card) = v.cards.get_mut(&id) {
+                            if !card.is_deleted() {
+                                card.mark_deleted(dev_id);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+                st.selected_ids.clear();
+                st.selection_mode = false;
+                count
+            };
+            if moved > 0 {
+                persist_vault();
+                let noun = if moved == 1 { "card" } else { "cards" };
+                show_toast(&toasts, &format!("Moved {moved} {noun} to Trash"));
+            }
+            if let Some(f) = refresh_ui.borrow().as_ref() {
+                f();
+            }
+        }
+    });
+
+    sel_restore_btn.connect_clicked({
+        let state = state.clone();
+        let persist_vault = persist_vault.clone();
+        let refresh_ui = refresh_ui.clone();
+        let toasts = toasts.clone();
+        move |_| {
+            let restored = {
+                let mut st = state.borrow_mut();
+                let ids: Vec<Uuid> = st.selected_ids.iter().copied().collect();
+                let mut count = 0usize;
+                if let Some(v) = st.vault.as_mut() {
+                    let dev_id = v.device_id;
+                    let dev_name = v.device_name.clone();
+                    for id in ids {
+                        if let Some(card) = v.cards.get_mut(&id) {
+                            if card.is_deleted() {
+                                card.restore(dev_id, &dev_name);
+                                count += 1;
+                            }
+                        }
+                    }
+                }
+                st.selected_ids.clear();
+                st.selection_mode = false;
+                count
+            };
+            if restored > 0 {
+                persist_vault();
+                let noun = if restored == 1 { "card" } else { "cards" };
+                show_toast(&toasts, &format!("Restored {restored} {noun} from Trash"));
+            }
+            if let Some(f) = refresh_ui.borrow().as_ref() {
+                f();
+            }
+        }
+    });
+
+    sel_purge_btn.connect_clicked({
+        let win_c = win.clone();
+        let state = state.clone();
+        let persist_vault = persist_vault.clone();
+        let refresh_ui = refresh_ui.clone();
+        let toasts = toasts.clone();
+        move |_| {
+            let trashed_ids: Vec<Uuid> = {
+                let st = state.borrow();
+                let Some(v) = st.vault.as_ref() else {
+                    return;
+                };
+                st.selected_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| v.cards.get(id).is_some_and(|c| c.is_deleted()))
+                    .collect()
+            };
+            if trashed_ids.is_empty() {
+                return;
+            }
+            let count = trashed_ids.len();
+            let noun = if count == 1 { "card" } else { "cards" };
+            let dlg = adw::AlertDialog::builder()
+                .heading("Delete Permanently?")
+                .body(&format!(
+                    "Permanently delete {count} selected {noun}? This cannot be undone and will remove them across synced devices."
+                ))
+                .build();
+            dlg.add_response("cancel", "Cancel");
+            dlg.add_response("purge", "Delete Permanently");
+            dlg.set_response_appearance("purge", adw::ResponseAppearance::Destructive);
+            dlg.set_default_response(Some("cancel"));
+
+            let state = state.clone();
+            let persist_vault = persist_vault.clone();
+            let refresh_ui = refresh_ui.clone();
+            let toasts = toasts.clone();
+            dlg.choose(&win_c, gio::Cancellable::NONE, move |resp| {
+                if resp == "purge" {
+                    let purged = {
+                        let mut st = state.borrow_mut();
+                        let mut n = 0usize;
+                        if let Some(v) = st.vault.as_mut() {
+                            for id in &trashed_ids {
+                                if v.purge_card(*id) {
+                                    n += 1;
+                                }
+                            }
+                        }
+                        st.selected_ids.clear();
+                        st.selection_mode = false;
+                        n
+                    };
+                    if purged > 0 {
+                        persist_vault();
+                        let noun = if purged == 1 { "card" } else { "cards" };
+                        show_toast(&toasts, &format!("Permanently deleted {purged} {noun}"));
+                    }
+                    if let Some(f) = refresh_ui.borrow().as_ref() {
+                        f();
+                    }
+                }
+            });
+        }
+    });
 
     // Inline login handler for the last-used vault
     let try_unlock_last: Rc<dyn Fn()> = {
@@ -1225,7 +1607,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                     if let Some(f) = refresh_ui.borrow().as_ref() {
                         f();
                     }
-                    toasts.add_toast(adw::Toast::new("Vault unlocked"));
+                    show_toast(&toasts, "Vault unlocked");
                     maybe_prompt_embedded_sync();
                 }
                 Err(e) => {
@@ -1343,7 +1725,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                             if let Some(f) = refresh_ui.borrow().as_ref() {
                                 f();
                             }
-                            toasts.add_toast(adw::Toast::new("Vault unlocked"));
+                            show_toast(&toasts, "Vault unlocked");
                             maybe_prompt_embedded_sync();
                         }
                         Err(e) => {
@@ -1417,7 +1799,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 if resp == "create" {
                     let pw = pw_e.text().to_string();
                     if pw.is_empty() {
-                        toasts.add_toast(adw::Toast::new("Master password cannot be empty"));
+                        show_toast(&toasts, "Master password cannot be empty");
                         return;
                     }
                     let vname = name_e.text().to_string();
@@ -1446,7 +1828,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                                         if let Some(f) = refresh_ui.borrow().as_ref() {
                                             f();
                                         }
-                                        toasts.add_toast(adw::Toast::new("New vault created (0600)"));
+                                        show_toast(&toasts, "New vault created (0600)");
                                     }
                                     Err(e) => {
                                         let err = adw::AlertDialog::builder().heading("Error").body(&e.to_string()).build();
@@ -1550,7 +1932,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                                                     if let Some(f) = refresh_ui.borrow().as_ref() {
                                                         f();
                                                     }
-                                                    toasts.add_toast(adw::Toast::new(&format!("Imported {count} cards into .cdeck")));
+                                                    show_toast(&toasts, &format!("Imported {count} cards into .cdeck"));
                                                 }
                                             }
                                         });
@@ -1582,7 +1964,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
             let new_id = {
                 let mut st = state.borrow_mut();
                 let Some(v) = st.vault.as_mut() else {
-                    toasts.add_toast(adw::Toast::new("Open or create a vault first"));
+                    show_toast(&toasts, "Open or create a vault first");
                     return;
                 };
                 if let Some(prev_id) = expanded_card_id.borrow_mut().take() {
@@ -1663,6 +2045,9 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         let win_c = win.clone();
         let clip_lbl = clip_lbl.clone();
         move |_, _| {
+            if state.borrow().vault.is_none() {
+                return;
+            }
             if auto_save_timer.borrow().is_some() {
                 persist_vault();
             }
@@ -1675,13 +2060,15 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 st.creds = None;
                 st.sig_status = None;
                 st.clipboard_gen += 1;
+                st.selection_mode = false;
+                st.selected_ids.clear();
             }
             win_c.clipboard().set_text("");
             clip_lbl.set_text("");
             if let Some(f) = refresh_ui.borrow().as_ref() {
                 f();
             }
-            toasts.add_toast(adw::Toast::new("Vault locked & keys zeroized"));
+            show_toast(&toasts, "Vault locked & keys zeroized");
         }
     });
     win.add_action(&act_lock);
@@ -1708,7 +2095,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                     if let Some(f) = refresh_ui.borrow().as_ref() {
                         f();
                     }
-                    toasts.add_toast(adw::Toast::new("Merged vault saved & opened (0600)"));
+                    show_toast(&toasts, "Merged vault saved & opened (0600)");
                 }
             });
         }
@@ -1744,7 +2131,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                             if let Some(f) = refresh_ui.borrow().as_ref() {
                                 f();
                             }
-                            toasts.add_toast(adw::Toast::new("Merged vault saved & opened"));
+                            show_toast(&toasts, "Merged vault saved & opened");
                         }
                     });
                     return true;
@@ -1764,7 +2151,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         move |_, _| {
             if state.borrow().vault.is_some() {
                 persist_vault();
-                toasts.add_toast(adw::Toast::new("Deck saved & encrypted"));
+                show_toast(&toasts, "Deck saved & encrypted");
             }
         }
     });
@@ -1849,7 +2236,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                     if let Some(ref cb) = on_done {
                         cb();
                     }
-                    toasts_c.add_toast(adw::Toast::new("Local vault is already up to date"));
+                    show_toast(&toasts_c, "Local vault is already up to date");
                     glib::ControlFlow::Break
                 }
                 Ok(Ok(DownloadOutcome::Downloaded {
@@ -1868,7 +2255,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                         let on_done_c = on_done.clone();
                         move |dest: PathBuf, bytes: Vec<u8>, sha256: String, revision: Option<u64>| {
                             if let Err(e) = write_vault_atomic(&dest, &bytes) {
-                                toasts_c.add_toast(adw::Toast::new(&format!("Write failed: {e}")));
+                                show_toast(&toasts_c, &format!("Write failed: {e}"));
                                 update_sync_sb_c();
                                 return;
                             }
@@ -1901,9 +2288,9 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                                         if let Some(f) = refresh_ui_c.borrow().as_ref() {
                                             f();
                                         }
-                                        toasts_c.add_toast(adw::Toast::new(
+                                        show_toast(&toasts_c, 
                                             "Vault restored & reloaded from server",
-                                        ));
+                                        );
                                     }
                                     Err(_) => {
                                         {
@@ -1960,7 +2347,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                     if let Some(ref cb) = on_done {
                         cb();
                     }
-                    toasts_c.add_toast(adw::Toast::new(&format!("Restore failed: {err}")));
+                    show_toast(&toasts_c, &format!("Restore failed: {err}"));
                     glib::ControlFlow::Break
                 }
                 Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
@@ -1983,11 +2370,11 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         let toasts = toasts.clone();
         Rc::new(move |on_done: Rc<dyn Fn()>| {
             if sync_in_flight.get() {
-                toasts.add_toast(adw::Toast::new("Sync already in progress"));
+                show_toast(&toasts, "Sync already in progress");
                 return;
             }
             if !sync_cfg.borrow().is_configured() {
-                toasts.add_toast(adw::Toast::new("Configure Server URL and Auth Token first"));
+                show_toast(&toasts, "Configure Server URL and Auth Token first");
                 return;
             }
             let (existing_path, has_unlocked_vault) = {

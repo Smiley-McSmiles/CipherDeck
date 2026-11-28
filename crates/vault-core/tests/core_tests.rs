@@ -256,3 +256,106 @@ fn password_generator_constraints_and_entropy() {
     assert_eq!(pp.password.split('-').count(), 5);
     assert!(pp.entropy_bits > 40.0);
 }
+
+#[test]
+fn purge_card_removes_card_and_records_tombstone() {
+    let mut vault = Vault::new("Main", "Desktop");
+    let card = Card::new_login(vault.device_id, "Desktop", "Example");
+    let card_id = card.id;
+    let card_hlc = card.max_hlc();
+    vault.add_card(card);
+
+    assert!(vault.purge_card(card_id));
+    assert!(!vault.cards.contains_key(&card_id));
+    let purge_hlc = vault.purged_cards.get(&card_id).copied().unwrap();
+    assert!(purge_hlc >= card_hlc);
+    assert_eq!(purge_hlc.device_id, vault.device_id);
+
+    // Purging an absent card returns false and updates tombstone
+    let missing_id = Uuid::new_v4();
+    assert!(!vault.purge_card(missing_id));
+    assert!(vault.purged_cards.contains_key(&missing_id));
+}
+
+#[test]
+fn merge_vaults_respects_purge_tombstone_and_newer_edits() {
+    let dev_a = Uuid::new_v4();
+    let dev_b = Uuid::new_v4();
+    let t_old = Hlc::new(1_700_000_000_000, 0, dev_a);
+    let t_purge = Hlc::new(1_700_000_010_000, 0, dev_b);
+    let t_newer_edit = Hlc::new(1_700_000_020_000, 0, dev_a);
+
+    let make_card = |id: Uuid, hlc: Hlc| Card {
+        id,
+        kind: LwwField::new(CardKind::Login, hlc, "Desktop"),
+        title: LwwField::new("Service".into(), hlc, "Desktop"),
+        username: LwwField::new("user".into(), hlc, "Desktop"),
+        password: LwwField::new("pw".into(), hlc, "Desktop"),
+        email: LwwField::new(String::new(), hlc, "Desktop"),
+        url: LwwField::new(String::new(), hlc, "Desktop"),
+        notes_markdown: LwwField::new(String::new(), hlc, "Desktop"),
+        folder: LwwField::new(String::new(), hlc, "Desktop"),
+        tags: LwwField::new(Vec::new(), hlc, "Desktop"),
+        favorite: LwwField::new(false, hlc, "Desktop"),
+        icon_color: LwwField::new(String::new(), hlc, "Desktop"),
+        custom_fields: BTreeMap::new(),
+        attachments: BTreeMap::new(),
+        created_at_ms: hlc.unix_ms,
+        deleted: None,
+    };
+
+    let purged_id = Uuid::new_v4();
+    let revived_id = Uuid::new_v4();
+
+    let mut vault_a = Vault::new("Main", "A");
+    vault_a.cards.insert(purged_id, make_card(purged_id, t_old));
+    vault_a
+        .cards
+        .insert(revived_id, make_card(revived_id, t_newer_edit));
+
+    let mut vault_b = Vault::new("Main", "B");
+    vault_b.purged_cards.insert(purged_id, t_purge);
+    vault_b.purged_cards.insert(revived_id, t_purge);
+
+    // Check both input orders for symmetry
+    for (first, second) in [
+        (("A", vault_a.clone()), ("B", vault_b.clone())),
+        (("B", vault_b), ("A", vault_a)),
+    ] {
+        let outcome = merge_vaults(
+            &[
+                SourceVaultInput {
+                    label: first.0.into(),
+                    vault: first.1,
+                },
+                SourceVaultInput {
+                    label: second.0.into(),
+                    vault: second.1,
+                },
+            ],
+            None,
+            "Local",
+            &MergeOptions::default(),
+        );
+
+        // Purged card stays deleted and retains its tombstone
+        assert!(!outcome.merged.cards.contains_key(&purged_id));
+        assert_eq!(outcome.merged.purged_cards.get(&purged_id), Some(&t_purge));
+
+        // Card edited after an older purge survives and drops the stale tombstone
+        assert!(outcome.merged.cards.contains_key(&revived_id));
+        assert!(!outcome.merged.purged_cards.contains_key(&revived_id));
+    }
+}
+
+#[test]
+fn vault_json_without_purged_cards_defaults_to_empty() {
+    let vault = Vault::new("Legacy", "Desktop");
+    let mut json_val = serde_json::to_value(&vault).unwrap();
+    json_val.as_object_mut().unwrap().remove("purged_cards");
+    let json_str = serde_json::to_string(&json_val).unwrap();
+
+    let decoded: Vault = serde_json::from_str(&json_str).unwrap();
+    assert!(decoded.purged_cards.is_empty());
+    assert_eq!(decoded.vault_name.value, "Legacy");
+}

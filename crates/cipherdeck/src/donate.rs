@@ -16,7 +16,7 @@ pub const DONATION_OPTIONS: &[(&str, &str)] = &[
 
 fn copy_donation_text(app_win: &adw::ApplicationWindow, toasts: &adw::ToastOverlay, text: &str) {
     app_win.clipboard().set_text(text);
-    toasts.add_toast(adw::Toast::new("Copied to clipboard."));
+    crate::window::show_toast(&toasts, "Copied to clipboard.");
 }
 
 pub fn build_donation_content(

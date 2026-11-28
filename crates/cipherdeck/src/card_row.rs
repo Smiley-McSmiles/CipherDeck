@@ -22,6 +22,8 @@ pub struct CardCallbacks {
     pub on_delete_empty: Rc<dyn Fn(Uuid)>,
     pub on_expand_changed: Rc<dyn Fn(Uuid, bool)>,
     pub on_toggle_trash: Rc<dyn Fn(Uuid, bool)>,
+    pub on_purge_card: Rc<dyn Fn(Uuid)>,
+    pub on_selection_toggled: Rc<dyn Fn(Uuid, bool)>,
     pub on_jump_card: Rc<dyn Fn(String)>,
 }
 
@@ -526,10 +528,16 @@ pub struct CardRow {
     title_lbl: gtk::Label,
     sub_lbl: gtk::Label,
     title_entry: Rc<RefCell<Option<adw::EntryRow>>>,
+    check_btn: Option<gtk::CheckButton>,
 }
 
 impl CardRow {
-    pub fn new(card: Card, callbacks: CardCallbacks) -> Self {
+    pub fn new(
+        card: Card,
+        callbacks: CardCallbacks,
+        selection_mode: bool,
+        is_selected: bool,
+    ) -> Self {
         let row = gtk::ListBoxRow::new();
         row.set_activatable(false);
         row.set_selectable(false);
@@ -546,12 +554,39 @@ impl CardRow {
                 row.add_css_class("strength-weak");
             }
         }
+        if selection_mode && is_selected {
+            row.add_css_class("selected-card");
+        }
 
         let outer = gtk::Box::new(gtk::Orientation::Vertical, 0);
         row.set_child(Some(&outer));
 
         let top = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         outer.append(&top);
+
+        let check_btn = if selection_mode {
+            let cb_btn = gtk::CheckButton::new();
+            cb_btn.set_active(is_selected);
+            cb_btn.set_valign(gtk::Align::Center);
+            cb_btn.set_margin_start(12);
+            cb_btn.add_css_class("selection-check");
+            let row_c = row.clone();
+            let on_sel = callbacks.on_selection_toggled.clone();
+            let cid = card.id;
+            cb_btn.connect_toggled(move |b| {
+                let active = b.is_active();
+                if active {
+                    row_c.add_css_class("selected-card");
+                } else {
+                    row_c.remove_css_class("selected-card");
+                }
+                on_sel(cid, active);
+            });
+            top.append(&cb_btn);
+            Some(cb_btn)
+        } else {
+            None
+        };
 
         let icon_name = if card.is_deleted() {
             "user-trash-symbolic"
@@ -719,13 +754,18 @@ impl CardRow {
             title_lbl,
             sub_lbl,
             title_entry,
+            check_btn: check_btn.clone(),
         };
 
         {
             let this_c = this.clone_handle();
             header_btn.connect_clicked(move |_| {
-                let next = !*this_c.expanded.borrow();
-                this_c.set_expanded(next);
+                if let Some(ref chk) = this_c.check_btn {
+                    chk.set_active(!chk.is_active());
+                } else {
+                    let next = !*this_c.expanded.borrow();
+                    this_c.set_expanded(next);
+                }
             });
         }
 
@@ -743,6 +783,15 @@ impl CardRow {
             title_lbl: self.title_lbl.clone(),
             sub_lbl: self.sub_lbl.clone(),
             title_entry: self.title_entry.clone(),
+            check_btn: self.check_btn.clone(),
+        }
+    }
+
+    pub fn set_selected(&self, selected: bool) {
+        if let Some(ref chk) = self.check_btn {
+            if chk.is_active() != selected {
+                chk.set_active(selected);
+            }
         }
     }
 
@@ -830,6 +879,8 @@ fn build_card_details(
     let trash_btn = gtk::Button::with_label(if is_deleted { "Restore" } else { "Trash" });
     if !is_deleted {
         trash_btn.add_css_class("destructive-action");
+    } else {
+        trash_btn.add_css_class("suggested-action");
     }
     {
         let cb_t = cb.clone();
@@ -837,6 +888,15 @@ fn build_card_details(
         trash_btn.connect_clicked(move |_| (cb_t.on_toggle_trash)(id, !is_deleted));
     }
     actions.append(&trash_btn);
+
+    if is_deleted {
+        let purge_btn = gtk::Button::with_label("Delete Permanently");
+        purge_btn.add_css_class("destructive-action");
+        let cb_p = cb.clone();
+        let id = c.id;
+        purge_btn.connect_clicked(move |_| (cb_p.on_purge_card)(id));
+        actions.append(&purge_btn);
+    }
     details.append(&actions);
 
     // 2. Stat tiles

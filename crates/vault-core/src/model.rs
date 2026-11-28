@@ -349,6 +349,9 @@ pub struct Vault {
     pub trusted_devices: BTreeMap<Uuid, DeviceIdentity>,
     #[serde(default)]
     pub cards: BTreeMap<Uuid, Card>,
+    /// CRDT tombstones for permanently purged cards (card UUID -> purge HLC).
+    #[serde(default)]
+    pub purged_cards: BTreeMap<Uuid, Hlc>,
     /// Content-addressed attachment blobs keyed by BLAKE3 hex digest.
     #[serde(default)]
     pub blobs: BTreeMap<String, Vec<u8>>,
@@ -392,6 +395,7 @@ impl Vault {
             signing_seed,
             trusted_devices,
             cards: BTreeMap::new(),
+            purged_cards: BTreeMap::new(),
             blobs: BTreeMap::new(),
             snapshot_signature: None,
             sync_config: None,
@@ -410,6 +414,21 @@ impl Vault {
         let id = card.id;
         self.cards.insert(id, card);
         id
+    }
+
+    /// Permanently remove a card and record a CRDT purge tombstone so older copies
+    /// are not resurrected during sync. Returns whether the card was present.
+    pub fn purge_card(&mut self, id: Uuid) -> bool {
+        let removed = self.cards.remove(&id);
+        let prev = removed
+            .as_ref()
+            .map(|c| c.max_hlc())
+            .into_iter()
+            .chain(self.purged_cards.get(&id).copied())
+            .max();
+        self.purged_cards
+            .insert(id, Hlc::tick(prev, self.device_id));
+        removed.is_some()
     }
 
     /// Store an attachment blob deduplicated by BLAKE3 hash.

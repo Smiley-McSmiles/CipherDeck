@@ -307,3 +307,18 @@ button.filter-active {
   background-color: alpha(@error_color, 0.16);
   color: @error_color;
 }
+
+row.vault-card.selected-card {
+  background-color: alpha(@accent_bg_color, 0.10);
+  box-shadow:
+    0 0 0 1px alpha(@accent_color, 0.45),
+    0 1px 3px 1px rgba(0, 0, 6, 0.07);
+}
+
+checkbutton.selection-check {
+  margin-right: 2px;
+}
+
+actionbar.selection-bar > revealer > box {
+  padding: 4px 8px;
+}

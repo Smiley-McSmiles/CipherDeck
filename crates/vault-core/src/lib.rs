@@ -17,8 +17,8 @@ pub use merge::{
     SourceSummary, SourceVaultInput,
 };
 pub use model::{
-    AttachmentRef, Card, CardKind, CustomFieldValue, DeviceIdentity, FieldRevision, Hlc, LwwField,
-    SnapshotSignature, Vault,
+    AttachmentRef, Card, CardKind, CustomFieldValue, DeviceIdentity, EmbeddedSyncConfig,
+    FieldRevision, Hlc, LwwField, SnapshotSignature, Vault,
 };
 pub use password_gen::{
     estimate_entropy_bits, generate_password, strength_from_entropy, GeneratedPassword,

@@ -1,9 +1,12 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::mpsc;
+use std::time::Duration;
 
 use adw::prelude::*;
+use chrono::Utc;
 use gtk::{gdk, gio, glib};
 use uuid::Uuid;
 use vault_core::{
@@ -14,6 +17,12 @@ use vault_core::{
 use crate::card_row::{CardCallbacks, CardRow};
 use crate::donate::{present_about_dialog, present_donation_dialog};
 use crate::merge_dialog::present_merge_dialog;
+use crate::sync::{
+    download_vault_bytes, is_daily_backup_due, load_sync_config, resolve_vault_id,
+    save_sync_config, sha256_hex, sync_vault_with_merge, write_vault_atomic, DownloadOutcome,
+    SyncAction, SyncMode, SyncOutcome,
+};
+use crate::sync_dialog::{present_sync_dialog, SyncDialogCallbacks};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FilterKind {
@@ -254,8 +263,11 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     hb.pack_end(&lock_btn);
 
     let app_menu = gio::Menu::new();
-    app_menu.append(Some("Donate"), Some("win.donate"));
-    app_menu.append(Some("About CipherDeck"), Some("win.about"));
+    app_menu.append(Some("Sync & Backup…"), Some("win.sync-settings"));
+    let help_sec = gio::Menu::new();
+    help_sec.append(Some("Donate"), Some("win.donate"));
+    help_sec.append(Some("About CipherDeck"), Some("win.about"));
+    app_menu.append_section(None, &help_sec);
     let menu_btn = gtk::MenuButton::builder()
         .icon_name("open-menu-symbolic")
         .tooltip_text("Main Menu")
@@ -395,11 +407,24 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     login_clamp.set_child(Some(&login_box));
     login_clamp.set_visible(false);
 
+    let mode_btns = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+    mode_btns.set_halign(gtk::Align::Center);
+    let w_sync_server = gtk::Button::with_label("Sync to CipherDeck Sync Server…");
+    w_sync_server.add_css_class("pill");
+    w_sync_server.add_css_class("suggested-action");
+    w_sync_server.set_action_name(Some("win.sync-settings"));
+
+    let w_local_only = gtk::Button::with_label("Use Local .cdeck Files Only");
+    w_local_only.add_css_class("pill");
+    w_local_only.set_action_name(Some("win.open-vault"));
+
+    mode_btns.append(&w_sync_server);
+    mode_btns.append(&w_local_only);
+
     let welcome_btns = gtk::Box::new(gtk::Orientation::Horizontal, 10);
     welcome_btns.set_halign(gtk::Align::Center);
     let w_open = gtk::Button::with_label("Open .cdeck…");
     w_open.add_css_class("pill");
-    w_open.add_css_class("suggested-action");
     w_open.set_action_name(Some("win.open-vault"));
 
     let w_new = gtk::Button::with_label("Create New Deck…");
@@ -420,6 +445,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     welcome_btns.append(&w_merge);
     welcome_box.append(&status_page);
     welcome_box.append(&login_clamp);
+    welcome_box.append(&mode_btns);
     welcome_box.append(&welcome_btns);
     stack.add_named(&welcome_box, Some("welcome"));
 
@@ -453,6 +479,11 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     clip_lbl.add_css_class("numeric");
     statusbar.append(&clip_lbl);
 
+    let sync_sb_btn = gtk::Button::with_label("Sync");
+    sync_sb_btn.add_css_class("flat");
+    sync_sb_btn.set_action_name(Some("win.sync-settings"));
+    statusbar.append(&sync_sb_btn);
+
     let merge_sb_btn = gtk::Button::with_label("Merge Archives…");
     merge_sb_btn.add_css_class("flat");
     merge_sb_btn.set_action_name(Some("win.merge-vaults"));
@@ -467,25 +498,312 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     let expanded_card_id: Rc<RefCell<Option<Uuid>>> = Rc::new(RefCell::new(None));
     let pending_expand_id: Rc<RefCell<Option<Uuid>>> = Rc::new(RefCell::new(None));
 
+    let sync_cfg = Rc::new(RefCell::new(load_sync_config()));
+    let sync_in_flight = Rc::new(Cell::new(false));
+    let sync_debounce_timer: Rc<RefCell<Option<glib::SourceId>>> = Rc::new(RefCell::new(None));
+
+    let update_sync_sb: Rc<dyn Fn()> = {
+        let sync_cfg = sync_cfg.clone();
+        let sync_in_flight = sync_in_flight.clone();
+        let sync_sb_btn = sync_sb_btn.clone();
+        Rc::new(move || {
+            if sync_in_flight.get() {
+                sync_sb_btn.set_label("Syncing…");
+                return;
+            }
+            let cfg = sync_cfg.borrow();
+            if !cfg.is_configured() {
+                sync_sb_btn.set_label("Sync: Off");
+                sync_sb_btn.set_tooltip_text(Some("Configure remote .cdeck backup"));
+            } else if let Some(ref err) = cfg.last_error {
+                sync_sb_btn.set_label("Sync: Error");
+                sync_sb_btn.set_tooltip_text(Some(err));
+            } else {
+                let mode_tag = match cfg.mode {
+                    SyncMode::Manual => "Manual",
+                    SyncMode::Daily => "Daily",
+                    SyncMode::OnChange => "Auto",
+                };
+                sync_sb_btn.set_label(&format!("Sync: {mode_tag}"));
+                let tip = cfg
+                    .last_sync_at
+                    .as_deref()
+                    .map(|ts| format!("Last backed up: {ts}"))
+                    .unwrap_or_else(|| "Ready to sync".to_string());
+                sync_sb_btn.set_tooltip_text(Some(&tip));
+            }
+        })
+    };
+    update_sync_sb();
+
+    let maybe_prompt_embedded_sync: Rc<dyn Fn()> = {
+        let state = state.clone();
+        let sync_cfg = sync_cfg.clone();
+        let update_sync_sb = update_sync_sb.clone();
+        let win_c = win.clone();
+        let toasts = toasts.clone();
+        Rc::new(move || {
+            let Some(emb) = state
+                .borrow()
+                .vault
+                .as_ref()
+                .and_then(|v| v.sync_config.clone())
+            else {
+                return;
+            };
+            if emb.server_url.trim().is_empty() || emb.auth_token.trim().is_empty() {
+                return;
+            }
+            {
+                let cur = sync_cfg.borrow();
+                if cur.server_url.trim() == emb.server_url.trim()
+                    && cur.vault_id.trim() == emb.vault_id.trim()
+                    && cur.username.trim() == emb.username.trim()
+                    && cur.auth_token.trim() == emb.auth_token.trim()
+                {
+                    return;
+                }
+            }
+            let dlg = adw::AlertDialog::builder()
+                .heading("Apply Embedded Sync Settings?")
+                .body(format!(
+                    "This .cdeck vault contains encrypted sync settings:\nServer: {}\nUser: {}\nVault ID: {}\n\nApply these settings to this device?",
+                    emb.server_url,
+                    if emb.username.is_empty() { "(token)" } else { &emb.username },
+                    if emb.vault_id.is_empty() { "default" } else { &emb.vault_id },
+                ))
+                .build();
+            dlg.add_response("ignore", "Ignore");
+            dlg.add_response("apply", "Apply Settings");
+            dlg.set_response_appearance("apply", adw::ResponseAppearance::Suggested);
+            dlg.set_default_response(Some("apply"));
+
+            let sync_cfg_c = sync_cfg.clone();
+            let update_sync_sb_c = update_sync_sb.clone();
+            let toasts_c = toasts.clone();
+            dlg.choose(&win_c, gio::Cancellable::NONE, move |resp| {
+                if resp == "apply" {
+                    {
+                        let mut cfg = sync_cfg_c.borrow_mut();
+                        cfg.server_url = emb.server_url.clone();
+                        cfg.vault_id = emb.vault_id.clone();
+                        cfg.username = emb.username.clone();
+                        cfg.auth_token = emb.auth_token.clone();
+                        cfg.last_error = None;
+                        let _ = save_sync_config(&cfg);
+                    }
+                    update_sync_sb_c();
+                    toasts_c.add_toast(adw::Toast::new("Sync settings applied from vault"));
+                }
+            });
+        })
+    };
+
+    let trigger_upload: Rc<dyn Fn(bool, Option<Rc<dyn Fn()>>)> = {
+        let state = state.clone();
+        let sync_cfg = sync_cfg.clone();
+        let sync_in_flight = sync_in_flight.clone();
+        let update_sync_sb = update_sync_sb.clone();
+        let refresh_ui = refresh_ui.clone();
+        let toasts = toasts.clone();
+        Rc::new(move |show_toast: bool, on_done: Option<Rc<dyn Fn()>>| {
+            if sync_in_flight.get() {
+                if show_toast {
+                    toasts.add_toast(adw::Toast::new("Sync already in progress"));
+                }
+                return;
+            }
+            let cfg = sync_cfg.borrow().clone();
+            if !cfg.is_configured() {
+                if show_toast {
+                    toasts.add_toast(adw::Toast::new("Configure Server URL and Auth Token first"));
+                }
+                return;
+            }
+            let (vault_path, local_vault, creds) = {
+                let st = state.borrow();
+                let path = st.vault_path.clone().or_else(|| st.last_vault_path.clone());
+                let is_open = path.is_some() && st.vault_path == path;
+                if is_open {
+                    (path, st.vault.clone(), st.creds.clone())
+                } else {
+                    (path, None, None)
+                }
+            };
+            let Some(path) = vault_path else {
+                if show_toast {
+                    toasts.add_toast(adw::Toast::new("No .cdeck vault file available to back up"));
+                }
+                return;
+            };
+            if !path.is_file() {
+                if show_toast {
+                    toasts.add_toast(adw::Toast::new("Vault file not found on disk"));
+                }
+                return;
+            }
+
+            sync_in_flight.set(true);
+            update_sync_sb();
+
+            let path_bg = path.clone();
+            let (tx, rx) = mpsc::channel::<Result<SyncOutcome, String>>();
+            std::thread::spawn(move || {
+                let res = sync_vault_with_merge(
+                    &cfg,
+                    &path_bg,
+                    local_vault,
+                    creds.as_ref(),
+                    KdfParams::strong(),
+                )
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+
+            let state_c = state.clone();
+            let sync_cfg_c = sync_cfg.clone();
+            let sync_in_flight_c = sync_in_flight.clone();
+            let update_sync_sb_c = update_sync_sb.clone();
+            let refresh_ui_c = refresh_ui.clone();
+            let toasts_c = toasts.clone();
+            let path_c = path.clone();
+            glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
+                Ok(Ok(outcome)) => {
+                    sync_in_flight_c.set(false);
+                    if let Some((merged_vault, sig)) = outcome.merged_vault {
+                        let updated_mem = {
+                            let mut st = state_c.borrow_mut();
+                            if st.vault_path.as_ref() == Some(&path_c) {
+                                st.vault = Some(merged_vault);
+                                st.sig_status = Some(sig);
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if updated_mem {
+                            if let Some(f) = refresh_ui_c.borrow().as_ref() {
+                                f();
+                            }
+                        }
+                    }
+                    {
+                        let mut cfg = sync_cfg_c.borrow_mut();
+                        cfg.last_sync_at = Some(Utc::now().to_rfc3339());
+                        cfg.last_sync_sha256 = Some(outcome.meta.sha256.clone());
+                        cfg.last_sync_revision = Some(outcome.meta.revision);
+                        cfg.last_error = None;
+                        let _ = save_sync_config(&cfg);
+                    }
+                    update_sync_sb_c();
+                    if let Some(ref cb) = on_done {
+                        cb();
+                    }
+                    match outcome.action {
+                        SyncAction::MergedAndUploaded { changes_count } => {
+                            if show_toast || changes_count > 0 {
+                                toasts_c.add_toast(adw::Toast::new(&format!(
+                                    "Synced & merged '{}' ({changes_count} change(s), rev {})",
+                                    outcome.meta.vault_id, outcome.meta.revision
+                                )));
+                            }
+                        }
+                        SyncAction::AlreadyUpToDate => {
+                            if show_toast {
+                                toasts_c.add_toast(adw::Toast::new(&format!(
+                                    "Already up to date ('{}' rev {})",
+                                    outcome.meta.vault_id, outcome.meta.revision
+                                )));
+                            }
+                        }
+                        SyncAction::UploadedInitial | SyncAction::UploadedLocal => {
+                            if show_toast {
+                                toasts_c.add_toast(adw::Toast::new(&format!(
+                                    "Backed up '{}' (rev {})",
+                                    outcome.meta.vault_id, outcome.meta.revision
+                                )));
+                            }
+                        }
+                    }
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    sync_in_flight_c.set(false);
+                    {
+                        let mut cfg = sync_cfg_c.borrow_mut();
+                        cfg.last_error = Some(err.clone());
+                        let _ = save_sync_config(&cfg);
+                    }
+                    update_sync_sb_c();
+                    if let Some(ref cb) = on_done {
+                        cb();
+                    }
+                    toasts_c.add_toast(adw::Toast::new(&format!("Backup failed: {err}")));
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    sync_in_flight_c.set(false);
+                    update_sync_sb_c();
+                    glib::ControlFlow::Break
+                }
+            });
+        })
+    };
+
+    let schedule_sync_on_change: Rc<dyn Fn()> = {
+        let sync_cfg = sync_cfg.clone();
+        let sync_debounce_timer = sync_debounce_timer.clone();
+        let trigger_upload = trigger_upload.clone();
+        Rc::new(move || {
+            let cfg = sync_cfg.borrow();
+            if cfg.mode != SyncMode::OnChange || !cfg.is_configured() {
+                return;
+            }
+            drop(cfg);
+            if let Some(src) = sync_debounce_timer.borrow_mut().take() {
+                src.remove();
+            }
+            let timer_ref = sync_debounce_timer.clone();
+            let trigger_c = trigger_upload.clone();
+            let src = glib::timeout_add_local_once(Duration::from_secs(2), move || {
+                *timer_ref.borrow_mut() = None;
+                trigger_c(false, None);
+            });
+            *sync_debounce_timer.borrow_mut() = Some(src);
+        })
+    };
+
     let persist_vault: Rc<dyn Fn()> = {
         let state = state.clone();
         let toasts = toasts.clone();
         let auto_save_timer = auto_save_timer.clone();
+        let schedule_sync_on_change = schedule_sync_on_change.clone();
         Rc::new(move || {
             if let Some(src) = auto_save_timer.borrow_mut().take() {
                 src.remove();
             }
-            let mut st = state.borrow_mut();
-            let Some(path) = st.vault_path.clone() else {
-                return;
-            };
-            let Some(creds) = st.creds.clone() else {
-                return;
-            };
-            if let Some(vault) = st.vault.as_mut() {
-                if let Err(e) = save_vault_file(&path, vault, &creds, KdfParams::strong()) {
-                    toasts.add_toast(adw::Toast::new(&format!("Save failed: {e}")));
+            let saved_ok = {
+                let mut st = state.borrow_mut();
+                let Some(path) = st.vault_path.clone() else {
+                    return;
+                };
+                let Some(creds) = st.creds.clone() else {
+                    return;
+                };
+                if let Some(vault) = st.vault.as_mut() {
+                    if let Err(e) = save_vault_file(&path, vault, &creds, KdfParams::strong()) {
+                        toasts.add_toast(adw::Toast::new(&format!("Save failed: {e}")));
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    false
                 }
+            };
+            if saved_ok {
+                schedule_sync_on_change();
             }
         })
     };
@@ -892,6 +1210,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         let toasts = toasts.clone();
         let login_pw_entry = login_pw_entry.clone();
         let login_err_lbl = login_err_lbl.clone();
+        let maybe_prompt_embedded_sync = maybe_prompt_embedded_sync.clone();
         Rc::new(move || {
             let Some(path) = state.borrow().last_vault_path.clone() else {
                 return;
@@ -907,6 +1226,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                         f();
                     }
                     toasts.add_toast(adw::Toast::new("Vault unlocked"));
+                    maybe_prompt_embedded_sync();
                 }
                 Err(e) => {
                     login_err_lbl.set_text(&e.to_string());
@@ -986,6 +1306,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         let state = state.clone();
         let refresh_ui = refresh_ui.clone();
         let toasts = toasts.clone();
+        let maybe_prompt_embedded_sync = maybe_prompt_embedded_sync.clone();
         Rc::new(move |path: PathBuf| {
             let dialog = adw::AlertDialog::builder()
                 .heading("Unlock Vault")
@@ -1012,6 +1333,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
             let state = state.clone();
             let refresh_ui = refresh_ui.clone();
             let toasts = toasts.clone();
+            let maybe_prompt_embedded_sync = maybe_prompt_embedded_sync.clone();
             dialog.choose(&win, gio::Cancellable::NONE, move |resp| {
                 if resp == "unlock" {
                     let creds = Credentials::from_password(pw_entry.text().to_string());
@@ -1022,6 +1344,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                                 f();
                             }
                             toasts.add_toast(adw::Toast::new("Vault unlocked"));
+                            maybe_prompt_embedded_sync();
                         }
                         Err(e) => {
                             let err = adw::AlertDialog::builder()
@@ -1468,6 +1791,358 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     });
     win.add_action(&act_donate);
 
+    let perform_restore: Rc<dyn Fn(Option<PathBuf>, Option<Rc<dyn Fn()>>)> = {
+        let state = state.clone();
+        let sync_cfg = sync_cfg.clone();
+        let sync_in_flight = sync_in_flight.clone();
+        let update_sync_sb = update_sync_sb.clone();
+        let refresh_ui = refresh_ui.clone();
+        let open_wsafe_prompt = open_wsafe_prompt.clone();
+        let win_c = win.clone();
+        let toasts = toasts.clone();
+        Rc::new(move |explicit_dest: Option<PathBuf>, on_done: Option<Rc<dyn Fn()>>| {
+            let cfg = sync_cfg.borrow().clone();
+            let active_path = {
+                let st = state.borrow();
+                st.vault_path.clone().or_else(|| st.last_vault_path.clone())
+            };
+            let dest_opt = explicit_dest.or(active_path);
+            let vault_id = resolve_vault_id(&cfg.vault_id, dest_opt.as_deref());
+            let if_none_match = dest_opt
+                .as_ref()
+                .and_then(|p| std::fs::read(p).ok())
+                .map(|b| sha256_hex(&b));
+
+            sync_in_flight.set(true);
+            update_sync_sb();
+
+            let (tx, rx) = mpsc::channel::<Result<DownloadOutcome, String>>();
+            std::thread::spawn(move || {
+                let res = download_vault_bytes(
+                    &cfg.server_url,
+                    &cfg.auth_token,
+                    &vault_id,
+                    if_none_match.as_deref(),
+                )
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+
+            let state_c = state.clone();
+            let sync_cfg_c = sync_cfg.clone();
+            let sync_in_flight_c = sync_in_flight.clone();
+            let update_sync_sb_c = update_sync_sb.clone();
+            let refresh_ui_c = refresh_ui.clone();
+            let open_wsafe_prompt_c = open_wsafe_prompt.clone();
+            let win_cc = win_c.clone();
+            let toasts_c = toasts.clone();
+            glib::timeout_add_local(Duration::from_millis(50), move || match rx.try_recv() {
+                Ok(Ok(DownloadOutcome::NotModified)) => {
+                    sync_in_flight_c.set(false);
+                    {
+                        let mut cfg = sync_cfg_c.borrow_mut();
+                        cfg.last_sync_at = Some(Utc::now().to_rfc3339());
+                        cfg.last_error = None;
+                        let _ = save_sync_config(&cfg);
+                    }
+                    update_sync_sb_c();
+                    if let Some(ref cb) = on_done {
+                        cb();
+                    }
+                    toasts_c.add_toast(adw::Toast::new("Local vault is already up to date"));
+                    glib::ControlFlow::Break
+                }
+                Ok(Ok(DownloadOutcome::Downloaded {
+                    bytes,
+                    sha256,
+                    revision,
+                })) => {
+                    sync_in_flight_c.set(false);
+                    let finish_with_path = {
+                        let state_c = state_c.clone();
+                        let sync_cfg_c = sync_cfg_c.clone();
+                        let update_sync_sb_c = update_sync_sb_c.clone();
+                        let refresh_ui_c = refresh_ui_c.clone();
+                        let open_wsafe_prompt_c = open_wsafe_prompt_c.clone();
+                        let toasts_c = toasts_c.clone();
+                        let on_done_c = on_done.clone();
+                        move |dest: PathBuf, bytes: Vec<u8>, sha256: String, revision: Option<u64>| {
+                            if let Err(e) = write_vault_atomic(&dest, &bytes) {
+                                toasts_c.add_toast(adw::Toast::new(&format!("Write failed: {e}")));
+                                update_sync_sb_c();
+                                return;
+                            }
+                            {
+                                let mut cfg = sync_cfg_c.borrow_mut();
+                                cfg.last_sync_at = Some(Utc::now().to_rfc3339());
+                                cfg.last_sync_sha256 = Some(sha256);
+                                if let Some(rev) = revision {
+                                    cfg.last_sync_revision = Some(rev);
+                                }
+                                cfg.last_error = None;
+                                let _ = save_sync_config(&cfg);
+                            }
+                            update_sync_sb_c();
+                            if let Some(ref cb) = on_done_c {
+                                cb();
+                            }
+
+                            let existing_creds = state_c.borrow().creds.clone();
+                            if let Some(creds) = existing_creds {
+                                match load_vault_file(&dest, &creds) {
+                                    Ok(dec) => {
+                                        activate_vault(
+                                            &state_c,
+                                            dest,
+                                            dec.vault,
+                                            creds,
+                                            dec.signature,
+                                        );
+                                        if let Some(f) = refresh_ui_c.borrow().as_ref() {
+                                            f();
+                                        }
+                                        toasts_c.add_toast(adw::Toast::new(
+                                            "Vault restored & reloaded from server",
+                                        ));
+                                    }
+                                    Err(_) => {
+                                        {
+                                            let mut st = state_c.borrow_mut();
+                                            st.vault = None;
+                                            st.vault_path = None;
+                                            st.last_vault_path = Some(dest.clone());
+                                            st.creds = None;
+                                            st.sig_status = None;
+                                        }
+                                        if let Some(f) = refresh_ui_c.borrow().as_ref() {
+                                            f();
+                                        }
+                                        open_wsafe_prompt_c(dest);
+                                    }
+                                }
+                            } else {
+                                save_last_vault_path(&dest);
+                                state_c.borrow_mut().last_vault_path = Some(dest.clone());
+                                if let Some(f) = refresh_ui_c.borrow().as_ref() {
+                                    f();
+                                }
+                                open_wsafe_prompt_c(dest);
+                            }
+                        }
+                    };
+
+                    if let Some(dest) = dest_opt.clone() {
+                        finish_with_path(dest, bytes, sha256, revision);
+                    } else {
+                        let vid = resolve_vault_id(&sync_cfg_c.borrow().vault_id, None);
+                        let fd = gtk::FileDialog::builder()
+                            .title("Save Restored .cdeck Vault")
+                            .initial_name(format!("{vid}.cdeck"))
+                            .build();
+                        fd.save(Some(&win_cc), gio::Cancellable::NONE, move |res| {
+                            if let Ok(file) = res {
+                                if let Some(path) = file.path() {
+                                    finish_with_path(path, bytes, sha256, revision);
+                                }
+                            }
+                        });
+                    }
+                    glib::ControlFlow::Break
+                }
+                Ok(Err(err)) => {
+                    sync_in_flight_c.set(false);
+                    {
+                        let mut cfg = sync_cfg_c.borrow_mut();
+                        cfg.last_error = Some(err.clone());
+                        let _ = save_sync_config(&cfg);
+                    }
+                    update_sync_sb_c();
+                    if let Some(ref cb) = on_done {
+                        cb();
+                    }
+                    toasts_c.add_toast(adw::Toast::new(&format!("Restore failed: {err}")));
+                    glib::ControlFlow::Break
+                }
+                Err(mpsc::TryRecvError::Empty) => glib::ControlFlow::Continue,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    sync_in_flight_c.set(false);
+                    update_sync_sb_c();
+                    glib::ControlFlow::Break
+                }
+            });
+        })
+    };
+
+    let trigger_restore: Rc<dyn Fn(Rc<dyn Fn()>)> = {
+        let state = state.clone();
+        let sync_cfg = sync_cfg.clone();
+        let sync_in_flight = sync_in_flight.clone();
+        let perform_restore = perform_restore.clone();
+        let trigger_upload = trigger_upload.clone();
+        let win_c = win.clone();
+        let toasts = toasts.clone();
+        Rc::new(move |on_done: Rc<dyn Fn()>| {
+            if sync_in_flight.get() {
+                toasts.add_toast(adw::Toast::new("Sync already in progress"));
+                return;
+            }
+            if !sync_cfg.borrow().is_configured() {
+                toasts.add_toast(adw::Toast::new("Configure Server URL and Auth Token first"));
+                return;
+            }
+            let (existing_path, has_unlocked_vault) = {
+                let st = state.borrow();
+                let path = st.vault_path.clone().or_else(|| st.last_vault_path.clone());
+                let unlocked = st.vault.is_some() && st.creds.is_some() && st.vault_path.is_some();
+                (path, unlocked)
+            };
+            if has_unlocked_vault {
+                let dlg = adw::AlertDialog::builder()
+                    .heading("Merge with Server Vault?")
+                    .body("A local vault is currently open. CipherDeck will download the remote vault, merge any changes into your open vault, and upload the merged result.")
+                    .build();
+                dlg.add_response("cancel", "Cancel");
+                dlg.add_response("overwrite", "Overwrite Local");
+                dlg.add_response("merge", "Merge & Sync");
+                dlg.set_response_appearance("overwrite", adw::ResponseAppearance::Destructive);
+                dlg.set_response_appearance("merge", adw::ResponseAppearance::Suggested);
+                dlg.set_default_response(Some("merge"));
+                let trigger_upload = trigger_upload.clone();
+                let perform_restore = perform_restore.clone();
+                dlg.choose(&win_c, gio::Cancellable::NONE, move |resp| {
+                    if resp == "merge" {
+                        trigger_upload(true, Some(on_done.clone()));
+                    } else if resp == "overwrite" {
+                        perform_restore(existing_path.clone(), Some(on_done.clone()));
+                    }
+                });
+            } else if let Some(path) = existing_path {
+                let dlg = adw::AlertDialog::builder()
+                    .heading("Restore Vault from Server?")
+                    .body(format!(
+                        "This will download the remote .cdeck vault and overwrite:\n{}",
+                        path.display()
+                    ))
+                    .build();
+                dlg.add_response("cancel", "Cancel");
+                dlg.add_response("restore", "Restore & Overwrite");
+                dlg.set_response_appearance("restore", adw::ResponseAppearance::Destructive);
+                dlg.set_default_response(Some("cancel"));
+                let perform_restore = perform_restore.clone();
+                dlg.choose(&win_c, gio::Cancellable::NONE, move |resp| {
+                    if resp == "restore" {
+                        perform_restore(Some(path.clone()), Some(on_done.clone()));
+                    }
+                });
+            } else {
+                perform_restore(None, Some(on_done));
+            }
+        })
+    };
+
+    let act_sync_settings = gio::SimpleAction::new("sync-settings", None);
+    act_sync_settings.connect_activate({
+        let win_c = win.clone();
+        let toasts_c = toasts.clone();
+        let sync_cfg = sync_cfg.clone();
+        let update_sync_sb = update_sync_sb.clone();
+        let trigger_upload = trigger_upload.clone();
+        let trigger_restore = trigger_restore.clone();
+        let persist_vault = persist_vault.clone();
+        let state = state.clone();
+        move |_, _| {
+            let update_sb = update_sync_sb.clone();
+            let trigger_up = trigger_upload.clone();
+            let trigger_down = trigger_restore.clone();
+            let trigger_down_vid = trigger_restore.clone();
+            let sync_cfg_vid = sync_cfg.clone();
+            let update_sb_vid = update_sync_sb.clone();
+            let st_path = state.clone();
+            let st_get_emb = state.clone();
+            let st_set_emb = state.clone();
+            let st_has = state.clone();
+            let persist_emb = persist_vault.clone();
+            present_sync_dialog(
+                &win_c,
+                &toasts_c,
+                sync_cfg.clone(),
+                SyncDialogCallbacks {
+                    on_config_changed: Rc::new(move || {
+                        update_sb();
+                    }),
+                    on_backup_now: Rc::new(move |on_done| {
+                        trigger_up(true, Some(on_done));
+                    }),
+                    on_restore_pull: Rc::new(move |on_done| {
+                        trigger_down(on_done);
+                    }),
+                    on_restore_vault_id: Rc::new(move |vid, on_done| {
+                        {
+                            let mut cfg = sync_cfg_vid.borrow_mut();
+                            cfg.vault_id = vid;
+                            let _ = save_sync_config(&cfg);
+                        }
+                        update_sb_vid();
+                        trigger_down_vid(on_done);
+                    }),
+                    current_vault_path: Rc::new(move || {
+                        let st = st_path.borrow();
+                        st.vault_path.clone().or_else(|| st.last_vault_path.clone())
+                    }),
+                    get_embedded_sync: Rc::new(move || {
+                        st_get_emb
+                            .borrow()
+                            .vault
+                            .as_ref()
+                            .and_then(|v| v.sync_config.clone())
+                    }),
+                    set_embedded_sync: Rc::new(move |emb| {
+                        {
+                            let mut st = st_set_emb.borrow_mut();
+                            if let Some(v) = st.vault.as_mut() {
+                                v.sync_config = emb;
+                            }
+                        }
+                        persist_emb();
+                    }),
+                    has_open_vault: Rc::new(move || st_has.borrow().vault.is_some()),
+                },
+            );
+        }
+    });
+    win.add_action(&act_sync_settings);
+
+    // Daily automatic backup check (runs on startup after a short delay, and every 15 minutes)
+    {
+        let sync_cfg = sync_cfg.clone();
+        let sync_in_flight = sync_in_flight.clone();
+        let trigger_upload = trigger_upload.clone();
+        let state = state.clone();
+        let check_daily = move || {
+            let has_vault = {
+                let st = state.borrow();
+                st.vault_path
+                    .as_ref()
+                    .or(st.last_vault_path.as_ref())
+                    .is_some_and(|p| p.is_file())
+            };
+            if has_vault
+                && !sync_in_flight.get()
+                && is_daily_backup_due(&sync_cfg.borrow(), Utc::now())
+            {
+                trigger_upload(false, None);
+            }
+        };
+        let check_once = check_daily.clone();
+        glib::timeout_add_local_once(Duration::from_secs(5), move || {
+            check_once();
+        });
+        glib::timeout_add_local(Duration::from_secs(15 * 60), move || {
+            check_daily();
+            glib::ControlFlow::Continue
+        });
+    }
+
     let act_about = gio::SimpleAction::new("about", None);
     act_about.connect_activate({
         let win_c = win.clone();
@@ -1554,6 +2229,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     app.set_accels_for_action("win.lock-vault", &["<Ctrl>l"]);
     app.set_accels_for_action("win.merge-vaults", &["<Ctrl>m"]);
     app.set_accels_for_action("win.focus-search", &["<Ctrl>f"]);
+    app.set_accels_for_action("win.sync-settings", &["<Ctrl>comma"]);
     app.set_accels_for_action("win.quit", &["<Ctrl>q"]);
 
     win

@@ -500,3 +500,56 @@ pub fn load_vault_file(path: &Path, creds: &Credentials) -> Result<DecryptedVaul
     let bytes = fs::read(path)?;
     decrypt_vault(&bytes, creds)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Card, EmbeddedSyncConfig, LwwField};
+
+    #[test]
+    fn legacy_cdeck_without_sync_config_loads_and_upgrades_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.cdeck");
+        let creds = Credentials::from_password("master-password-123");
+
+        let mut vault = Vault::new("Legacy Vault", "workstation");
+        let mut card = Card::new_login(vault.device_id, &vault.device_name, "GitHub");
+        card.username = LwwField::new("alice".into(), card.title.hlc, &vault.device_name);
+        card.password = LwwField::new("s3cr3t!".into(), card.title.hlc, &vault.device_name);
+        let card_id = vault.add_card(card);
+        vault.sync_config = None;
+
+        // With skip_serializing_if = "Option::is_none", the CBOR payload has no `sync_config` key.
+        save_vault_file(&path, &mut vault, &creds, KdfParams::test_fast()).unwrap();
+
+        let dec_legacy = load_vault_file(&path, &creds).unwrap();
+        assert_eq!(dec_legacy.signature, SignatureVerification::VerifiedTrusted);
+        assert!(dec_legacy.vault.sync_config.is_none());
+        assert_eq!(dec_legacy.vault.vault_name.value, "Legacy Vault");
+        let loaded_card = dec_legacy.vault.cards.get(&card_id).unwrap();
+        assert_eq!(loaded_card.title.value, "GitHub");
+        assert_eq!(loaded_card.username.value, "alice");
+        assert_eq!(loaded_card.password.value, "s3cr3t!");
+
+        // Upgrade by attaching EmbeddedSyncConfig and saving again.
+        let mut upgraded = dec_legacy.vault;
+        let emb = EmbeddedSyncConfig {
+            server_url: "https://vault.example.com".into(),
+            vault_id: "legacy".into(),
+            username: "alice".into(),
+            auth_token: "cds_token_123".into(),
+        };
+        upgraded.sync_config = Some(emb.clone());
+        save_vault_file(&path, &mut upgraded, &creds, KdfParams::test_fast()).unwrap();
+
+        let dec_upgraded = load_vault_file(&path, &creds).unwrap();
+        assert_eq!(dec_upgraded.signature, SignatureVerification::VerifiedTrusted);
+        assert_eq!(dec_upgraded.vault.sync_config, Some(emb));
+        assert_eq!(dec_upgraded.vault.vault_name.value, "Legacy Vault");
+        assert_eq!(dec_upgraded.vault.cards.len(), 1);
+        let reloaded_card = dec_upgraded.vault.cards.get(&card_id).unwrap();
+        assert_eq!(reloaded_card.title.value, "GitHub");
+        assert_eq!(reloaded_card.username.value, "alice");
+        assert_eq!(reloaded_card.password.value, "s3cr3t!");
+    }
+}

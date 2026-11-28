@@ -326,6 +326,15 @@ pub struct SnapshotSignature {
     pub signature: Vec<u8>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EmbeddedSyncConfig {
+    pub server_url: String,
+    pub vault_id: String,
+    pub username: String,
+    pub auth_token: String,
+}
+
 /// Canonical vault body signed by Ed25519 (excludes the signature field itself).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Vault {
@@ -346,6 +355,9 @@ pub struct Vault {
     /// Ed25519 signature over the canonical CBOR of the vault content.
     #[serde(default)]
     pub snapshot_signature: Option<SnapshotSignature>,
+    /// Optional encrypted sync metadata (never included in plaintext header or Ed25519 signing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_config: Option<EmbeddedSyncConfig>,
 }
 
 impl Vault {
@@ -382,6 +394,7 @@ impl Vault {
             cards: BTreeMap::new(),
             blobs: BTreeMap::new(),
             snapshot_signature: None,
+            sync_config: None,
         }
     }
 
@@ -439,5 +452,37 @@ impl Vault {
             }
         }
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_sync_config_cbor_backward_compat() {
+        let mut v_none = Vault::new("test", "dev");
+        let mut buf_none = Vec::new();
+        ciborium::into_writer(&v_none, &mut buf_none).unwrap();
+
+        let mut v_some = v_none.clone();
+        v_some.sync_config = Some(EmbeddedSyncConfig {
+            server_url: "https://vault.example.com".into(),
+            vault_id: "personal".into(),
+            username: "alice".into(),
+            auth_token: "cds_tok".into(),
+        });
+        let mut buf_some = Vec::new();
+        ciborium::into_writer(&v_some, &mut buf_some).unwrap();
+        assert!(buf_some.len() > buf_none.len());
+
+        let dec_none: Vault = ciborium::from_reader(buf_none.as_slice()).unwrap();
+        assert!(dec_none.sync_config.is_none());
+
+        let dec_some: Vault = ciborium::from_reader(buf_some.as_slice()).unwrap();
+        assert_eq!(dec_some.sync_config, v_some.sync_config);
+
+        v_none.sync_config = None;
+        assert!(v_none.sync_config.is_none());
     }
 }

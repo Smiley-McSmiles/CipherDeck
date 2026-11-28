@@ -3,6 +3,8 @@ mod cli;
 mod donate;
 mod merge_dialog;
 mod password_gen_widget;
+mod sync;
+mod sync_dialog;
 mod window;
 
 use adw::prelude::*;

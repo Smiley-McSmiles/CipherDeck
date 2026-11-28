@@ -114,6 +114,22 @@ cipherdeck gen --length 24
 
 ---
 
+## Cloud Sync &amp; Automatic Backups (`cipherdeck-server`)
+
+CipherDeck can optionally sync your encrypted `.cdeck` vault with a self-hosted [`cipherdeck-server`](https://github.com/Smiley-McSmiles/cipherdeck-server):
+
+1. **First Launch / Welcome Screen:** Choose **Sync to CipherDeck Sync Server…** to sign in and restore an existing vault (or create a new synced vault), or **Use Local .cdeck Files Only**.
+2. **Connect in Settings:** Open **Sync &amp; Backup…** (`Ctrl+,`) from the app menu:
+   - Enter your **Server URL** (e.g. `https://vault.example.com`).
+   - Sign in with your **Username** + **Sync Password** (**Sign In &amp; Fetch Token** — keep your Sync Password separate from your Vault Master Password), or paste a static bearer token.
+   - Choose a **Vault ID** (or click **Browse Server Vaults…** to pick an existing remote vault).
+3. **Automatic Backups &amp; CRDT Merge-on-Sync:**
+   - Choose **Off / Manual**, **Daily automatic backup**, or **After every new account or edit**.
+   - Every sync checks the server revision (`If-Match` / `If-None-Match`); if another device pushed changes, CipherDeck downloads, decrypts, and **CRDT-merges** both vaults before uploading—never blindly overwriting edits.
+   - Optionally enable **Embed sync config in .cdeck** to store your Server URL, Vault ID, Username, and Token inside the encrypted `.cdeck` payload for one-click setup on another device.
+
+---
+
 ## License
 
 Licensed under the [MIT License](LICENSE).

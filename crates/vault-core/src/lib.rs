@@ -18,7 +18,7 @@ pub use merge::{
 };
 pub use model::{
     AttachmentRef, Card, CardKind, CustomFieldValue, DeviceIdentity, EmbeddedSyncConfig,
-    FieldRevision, Hlc, LwwField, SnapshotSignature, Vault,
+    FieldRevision, Hlc, LwwField, SnapshotSignature, Vault, MAX_ATTACHMENT_BYTES,
 };
 pub use password_gen::{
     estimate_entropy_bits, generate_password, strength_from_entropy, GeneratedPassword,

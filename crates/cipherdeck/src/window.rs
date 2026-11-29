@@ -1412,6 +1412,134 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                         }
                     })
                 },
+                on_upload_attachment: {
+                    let win_ref = win_ref.clone();
+                    let state = state.clone();
+                    let persist_vault = persist_vault.clone();
+                    let refresh_ref = refresh_ref.clone();
+                    let pending_expand_id = pending_expand_id.clone();
+                    let toasts = toasts.clone();
+                    Rc::new(move |card_id: Uuid| {
+                        let fd = gtk::FileDialog::builder()
+                            .title("Attach File (< 1 MB)")
+                            .build();
+                        let state = state.clone();
+                        let persist_vault = persist_vault.clone();
+                        let refresh_ref = refresh_ref.clone();
+                        let pending_expand_id = pending_expand_id.clone();
+                        let toasts = toasts.clone();
+                        fd.open(Some(&win_ref), gio::Cancellable::NONE, move |res| {
+                            let Ok(file) = res else {
+                                return;
+                            };
+                            let Some(path) = file.path() else {
+                                show_toast(&toasts, "Selected file has no local path");
+                                return;
+                            };
+                            let bytes = match std::fs::read(&path) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    show_toast(&toasts, &format!("Failed to read file: {e}"));
+                                    return;
+                                }
+                            };
+                            if bytes.len() >= vault_core::MAX_ATTACHMENT_BYTES {
+                                show_toast(
+                                    &toasts,
+                                    &format!(
+                                        "File is too large ({} bytes). Attachments must be under 1 MB.",
+                                        bytes.len()
+                                    ),
+                                );
+                                return;
+                            }
+                            let filename = path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or("attachment")
+                                .to_string();
+                            let attach_res = {
+                                let mut st = state.borrow_mut();
+                                match st.vault.as_mut() {
+                                    Some(v) => v.add_attachment(card_id, &filename, bytes),
+                                    None => return,
+                                }
+                            };
+                            match attach_res {
+                                Ok(_) => {
+                                    persist_vault();
+                                    show_toast(&toasts, &format!("Attached {filename}"));
+                                    *pending_expand_id.borrow_mut() = Some(card_id);
+                                    if let Some(f) = refresh_ref.borrow().as_ref() {
+                                        f();
+                                    }
+                                }
+                                Err(e) => {
+                                    show_toast(&toasts, &format!("Failed to attach file: {e}"));
+                                }
+                            }
+                        });
+                    })
+                },
+                on_save_attachment: {
+                    let win_ref = win_ref.clone();
+                    let state = state.clone();
+                    let toasts = toasts.clone();
+                    Rc::new(move |blake3_hex: String, filename: String| {
+                        let data = {
+                            let st = state.borrow();
+                            st.vault
+                                .as_ref()
+                                .and_then(|v| v.blobs.get(&blake3_hex).cloned())
+                        };
+                        let Some(data) = data else {
+                            show_toast(&toasts, "Attachment data not found in vault");
+                            return;
+                        };
+                        let fd = gtk::FileDialog::builder()
+                            .title("Save Attachment")
+                            .initial_name(&filename)
+                            .build();
+                        let toasts = toasts.clone();
+                        fd.save(Some(&win_ref), gio::Cancellable::NONE, move |res| {
+                            let Ok(file) = res else {
+                                return;
+                            };
+                            let Some(path) = file.path() else {
+                                show_toast(&toasts, "Selected destination has no local path");
+                                return;
+                            };
+                            match std::fs::write(&path, &data) {
+                                Ok(()) => show_toast(&toasts, &format!("Saved {filename}")),
+                                Err(e) => show_toast(&toasts, &format!("Failed to save file: {e}")),
+                            }
+                        });
+                    })
+                },
+                on_remove_attachment: {
+                    let state = state.clone();
+                    let persist_vault = persist_vault.clone();
+                    let refresh_ref = refresh_ref.clone();
+                    let pending_expand_id = pending_expand_id.clone();
+                    let toasts = toasts.clone();
+                    Rc::new(move |card_id: Uuid, key: String| {
+                        let removed = {
+                            let mut st = state.borrow_mut();
+                            st.vault
+                                .as_mut()
+                                .is_some_and(|v| v.remove_attachment(card_id, &key))
+                        };
+                        if removed {
+                            persist_vault();
+                            show_toast(&toasts, "Attachment removed");
+                            *pending_expand_id.borrow_mut() = Some(card_id);
+                            if let Some(f) = refresh_ref.borrow().as_ref() {
+                                f();
+                            }
+                        }
+                    })
+                },
             };
 
             let expand_target = pending_expand_id.borrow_mut().take();

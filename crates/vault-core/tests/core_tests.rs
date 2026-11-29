@@ -5,7 +5,7 @@ use vault_core::{
     decrypt_vault, encrypt_vault, generate_password, load_vault_file, merge_vaults,
     save_vault_file, Card, CardKind, Credentials, GeneratorMode, Hlc, KdfParams, LwwField,
     MergeChangeKind, MergeOptions, PasswordGenConfig, SignatureVerification, SourceVaultInput,
-    StrengthLevel, Vault, VaultError,
+    StrengthLevel, Vault, VaultError, MAX_ATTACHMENT_BYTES,
 };
 
 #[test]
@@ -358,4 +358,144 @@ fn vault_json_without_purged_cards_defaults_to_empty() {
     let decoded: Vault = serde_json::from_str(&json_str).unwrap();
     assert!(decoded.purged_cards.is_empty());
     assert_eq!(decoded.vault_name.value, "Legacy");
+}
+
+#[test]
+fn attachment_size_limit_enforced() {
+    let mut vault = Vault::new("Main", "Desktop");
+    let card = Card::new_login(vault.device_id, "Desktop", "Keys");
+    let card_id = vault.add_card(card);
+
+    // Exactly 1 MiB (1_048_576 bytes) must be rejected (strictly < 1 MiB).
+    let exact_limit = vec![0x42u8; MAX_ATTACHMENT_BYTES];
+    assert!(matches!(
+        vault.add_attachment(card_id, "too_big.bin", exact_limit),
+        Err(VaultError::Validation(_))
+    ));
+
+    // Larger than 1 MiB must be rejected.
+    let over_limit = vec![0x42u8; MAX_ATTACHMENT_BYTES + 1];
+    assert!(matches!(
+        vault.add_attachment(card_id, "way_too_big.bin", over_limit),
+        Err(VaultError::Validation(_))
+    ));
+
+    // Empty filename must be rejected.
+    assert!(matches!(
+        vault.add_attachment(card_id, "   ", b"hello".to_vec()),
+        Err(VaultError::Validation(_))
+    ));
+
+    // Strictly less than 1 MiB (1_048_575 bytes) must be accepted.
+    let max_valid = vec![0x5Au8; MAX_ATTACHMENT_BYTES - 1];
+    let att = vault
+        .add_attachment(card_id, "recovery.txt", max_valid.clone())
+        .unwrap();
+    assert_eq!(att.size as usize, MAX_ATTACHMENT_BYTES - 1);
+    assert_eq!(att.filename, "recovery.txt");
+    assert_eq!(vault.blobs.get(&att.blake3_hex), Some(&max_valid));
+    assert_eq!(vault.cards[&card_id].active_attachments().count(), 1);
+}
+
+#[test]
+fn attachment_add_remove_and_gc_blobs() {
+    let mut vault = Vault::new("Main", "Desktop");
+    let card = Card::new_login(vault.device_id, "Desktop", "SSH");
+    let card_id = vault.add_card(card);
+
+    let att1 = vault
+        .add_attachment(card_id, "id_ed25519", b"private-key-bytes".to_vec())
+        .unwrap();
+    let att2 = vault
+        .add_attachment(card_id, "id_ed25519.pub", b"public-key-bytes".to_vec())
+        .unwrap();
+    assert_eq!(vault.blobs.len(), 2);
+    assert_eq!(vault.cards[&card_id].active_attachments().count(), 2);
+
+    let key1 = vault.cards[&card_id]
+        .active_attachments()
+        .find(|(_, a)| a.blake3_hex == att1.blake3_hex)
+        .map(|(k, _)| k.to_string())
+        .unwrap();
+
+    // Remove first attachment: tombstone stays in card.attachments, blob is GC'd.
+    assert!(vault.remove_attachment(card_id, &key1));
+    // Removing an already-tombstoned attachment returns false.
+    assert!(!vault.remove_attachment(card_id, &key1));
+
+    assert_eq!(vault.cards[&card_id].attachments.len(), 2);
+    let active: Vec<_> = vault.cards[&card_id].active_attachments().collect();
+    assert_eq!(active.len(), 1);
+    assert_eq!(active[0].1.blake3_hex, att2.blake3_hex);
+
+    assert!(!vault.blobs.contains_key(&att1.blake3_hex));
+    assert!(vault.blobs.contains_key(&att2.blake3_hex));
+}
+
+#[test]
+fn merge_vaults_propagates_attachment_additions_and_removals() {
+    let mut vault_a = Vault::new("Main", "Desktop");
+    let card = Card::new_login(vault_a.device_id, "Desktop", "Shared");
+    let card_id = vault_a.add_card(card);
+
+    let att1 = vault_a
+        .add_attachment(card_id, "old.txt", b"old-secret".to_vec())
+        .unwrap();
+    let att2 = vault_a
+        .add_attachment(card_id, "keep.txt", b"keep-secret".to_vec())
+        .unwrap();
+
+    // Clone to Device B with its own device identity
+    let mut vault_b = vault_a.clone();
+    vault_b.device_id = Uuid::new_v4();
+    vault_b.device_name = "Phone".into();
+
+    // Device A removes att1; Device B adds att3
+    let key1 = vault_a.cards[&card_id]
+        .active_attachments()
+        .find(|(_, a)| a.blake3_hex == att1.blake3_hex)
+        .map(|(k, _)| k.to_string())
+        .unwrap();
+    assert!(vault_a.remove_attachment(card_id, &key1));
+
+    let att3 = vault_b
+        .add_attachment(card_id, "new.txt", b"new-secret".to_vec())
+        .unwrap();
+
+    // Verify symmetry across both merge orders
+    for (first, second) in [
+        (("Desktop", vault_a.clone()), ("Phone", vault_b.clone())),
+        (("Phone", vault_b), ("Desktop", vault_a)),
+    ] {
+        let outcome = merge_vaults(
+            &[
+                SourceVaultInput {
+                    label: first.0.into(),
+                    vault: first.1,
+                },
+                SourceVaultInput {
+                    label: second.0.into(),
+                    vault: second.1,
+                },
+            ],
+            None,
+            "Local",
+            &MergeOptions::default(),
+        );
+
+        let merged_card = &outcome.merged.cards[&card_id];
+        let active_names: Vec<&str> = merged_card
+            .active_attachments()
+            .map(|(_, a)| a.filename.as_str())
+            .collect();
+        assert_eq!(active_names.len(), 2);
+        assert!(active_names.contains(&"keep.txt"));
+        assert!(active_names.contains(&"new.txt"));
+        assert!(!active_names.contains(&"old.txt"));
+
+        // Tombstoned attachment's blob must be GC'd in merged vault
+        assert!(!outcome.merged.blobs.contains_key(&att1.blake3_hex));
+        assert!(outcome.merged.blobs.contains_key(&att2.blake3_hex));
+        assert!(outcome.merged.blobs.contains_key(&att3.blake3_hex));
+    }
 }

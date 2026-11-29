@@ -25,6 +25,19 @@ pub struct CardCallbacks {
     pub on_selection_toggled: Rc<dyn Fn(Uuid, bool)>,
     pub on_modifier_select: Rc<dyn Fn(Uuid, bool, bool)>,
     pub on_jump_card: Rc<dyn Fn(String)>,
+    pub on_upload_attachment: Rc<dyn Fn(Uuid)>,
+    pub on_save_attachment: Rc<dyn Fn(String, String)>,
+    pub on_remove_attachment: Rc<dyn Fn(Uuid, String)>,
+}
+
+fn format_attachment_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
 }
 
 const ICON_COLORS: &[&str] = &[
@@ -1322,6 +1335,98 @@ fn build_card_details(
     notes_exp.add_row(&notes_row);
     list.append(&notes_exp);
 
+    // Section C2: File Attachments (< 1 MB)
+    let active_atts: Vec<(String, vault_core::AttachmentRef)> = c
+        .active_attachments()
+        .map(|(k, att)| (k.to_string(), att.clone()))
+        .collect();
+    let att_count = active_atts.len();
+    let att_exp = adw::ExpanderRow::builder()
+        .title("Attachments (&lt; 1 MB)")
+        .subtitle(if att_count == 0 {
+            "No attachments".to_string()
+        } else {
+            format!("{att_count} file{}", if att_count == 1 { "" } else { "s" })
+        })
+        .expanded(att_count > 0)
+        .build();
+
+    let att_container = gtk::Box::new(gtk::Orientation::Vertical, 8);
+    att_container.set_margin_start(12);
+    att_container.set_margin_end(12);
+    att_container.set_margin_top(8);
+    att_container.set_margin_bottom(10);
+
+    for (att_key, att) in active_atts {
+        let row_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        row_box.add_css_class("attachment-row");
+
+        let icon = gtk::Image::from_icon_name("mail-attachment-symbolic");
+        icon.add_css_class("dim-label");
+        row_box.append(&icon);
+
+        let name_lbl = gtk::Label::new(Some(&att.filename));
+        name_lbl.set_halign(gtk::Align::Start);
+        name_lbl.set_hexpand(true);
+        name_lbl.set_ellipsize(pango::EllipsizeMode::Middle);
+        name_lbl.add_css_class("attachment-name");
+        row_box.append(&name_lbl);
+
+        let size_lbl = gtk::Label::new(Some(&format_attachment_size(att.size)));
+        size_lbl.add_css_class("dim-label");
+        size_lbl.add_css_class("attachment-size");
+        row_box.append(&size_lbl);
+
+        let save_att_btn = gtk::Button::with_label("Save…");
+        save_att_btn.add_css_class("filter-chip");
+        save_att_btn.set_tooltip_text(Some("Save attachment to disk"));
+        {
+            let cb = cb.clone();
+            let blake3_hex = att.blake3_hex.clone();
+            let filename = att.filename.clone();
+            save_att_btn.connect_clicked(move |_| {
+                (cb.on_save_attachment)(blake3_hex.clone(), filename.clone());
+            });
+        }
+        row_box.append(&save_att_btn);
+
+        let remove_att_btn = gtk::Button::with_label("Remove");
+        remove_att_btn.add_css_class("filter-chip");
+        remove_att_btn.add_css_class("destructive-action");
+        remove_att_btn.set_tooltip_text(Some("Remove attachment"));
+        {
+            let cb = cb.clone();
+            let cid = c.id;
+            let key = att_key.clone();
+            remove_att_btn.connect_clicked(move |_| {
+                (cb.on_remove_attachment)(cid, key.clone());
+            });
+        }
+        row_box.append(&remove_att_btn);
+
+        att_container.append(&row_box);
+    }
+
+    let upload_btn = gtk::Button::with_label("Upload File…");
+    upload_btn.set_halign(gtk::Align::Start);
+    upload_btn.add_css_class("filter-chip");
+    upload_btn.set_tooltip_text(Some("Attach a file (< 1 MB)"));
+    {
+        let cb = cb.clone();
+        let cid = c.id;
+        upload_btn.connect_clicked(move |_| {
+            (cb.on_upload_attachment)(cid);
+        });
+    }
+    att_container.append(&upload_btn);
+
+    let att_row = gtk::ListBoxRow::new();
+    att_row.set_activatable(false);
+    att_row.set_selectable(false);
+    att_row.set_child(Some(&att_container));
+    att_exp.add_row(&att_row);
+    list.append(&att_exp);
+
     // Section D: Revision History & Provenance
     let hist_count = c.total_revisions();
     let hist_exp = adw::ExpanderRow::builder()
@@ -1505,7 +1610,16 @@ fn build_card_details(
 
 #[cfg(test)]
 mod tests {
-    use super::toggle_markdown_checkbox;
+    use super::{format_attachment_size, toggle_markdown_checkbox};
+
+    #[test]
+    fn format_attachment_size_formats_units() {
+        assert_eq!(format_attachment_size(0), "0 B");
+        assert_eq!(format_attachment_size(512), "512 B");
+        assert_eq!(format_attachment_size(1024), "1.0 KB");
+        assert_eq!(format_attachment_size(1_048_575), "1024.0 KB");
+        assert_eq!(format_attachment_size(1_048_576), "1.00 MB");
+    }
 
     #[test]
     fn toggle_markdown_checkbox_updates_target_item() {

@@ -4,6 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::error::{Result, VaultError};
+
+/// Maximum allowed size of a single attachment in bytes (strictly less than 1 MiB).
+pub const MAX_ATTACHMENT_BYTES: usize = 1024 * 1024;
+
 pub fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -293,6 +298,13 @@ impl Card {
             + self.tags.history.len()
     }
 
+    pub fn active_attachments(&self) -> impl Iterator<Item = (&str, &AttachmentRef)> {
+        self.attachments
+            .iter()
+            .filter(|(_, f)| !f.value.blake3_hex.is_empty())
+            .map(|(k, f)| (k.as_str(), &f.value))
+    }
+
     pub fn is_completely_empty(&self) -> bool {
         self.title.value.trim().is_empty()
             && self.username.value.trim().is_empty()
@@ -305,7 +317,7 @@ impl Card {
             && self.custom_fields.iter().all(|(k, v)| {
                 k.trim().is_empty() && v.value.value.trim().is_empty()
             })
-            && self.attachments.is_empty()
+            && self.active_attachments().next().is_none()
     }
 }
 
@@ -438,14 +450,78 @@ impl Vault {
         hex
     }
 
-    /// Remove blobs no longer referenced by any card (including trash).
+    /// Validate and attach a file (strictly `< MAX_ATTACHMENT_BYTES`) to a card.
+    pub fn add_attachment(
+        &mut self,
+        card_id: Uuid,
+        filename: impl Into<String>,
+        bytes: Vec<u8>,
+    ) -> Result<AttachmentRef> {
+        if bytes.len() >= MAX_ATTACHMENT_BYTES {
+            return Err(VaultError::Validation(format!(
+                "attachment size {} bytes exceeds maximum (< {} bytes)",
+                bytes.len(),
+                MAX_ATTACHMENT_BYTES
+            )));
+        }
+        let filename = filename.into();
+        if filename.trim().is_empty() {
+            return Err(VaultError::Validation(
+                "attachment filename cannot be empty".into(),
+            ));
+        }
+        if !self.cards.contains_key(&card_id) {
+            return Err(VaultError::Validation(format!("card {card_id} not found")));
+        }
+
+        let size = bytes.len() as u64;
+        let blake3_hex = blake3::hash(&bytes).to_hex().to_string();
+        self.blobs.entry(blake3_hex.clone()).or_insert(bytes);
+
+        let att_ref = AttachmentRef {
+            blake3_hex,
+            filename,
+            size,
+        };
+        let key = Uuid::new_v4().to_string();
+        let field = LwwField::new(att_ref.clone(), Hlc::now(self.device_id), &self.device_name);
+        self.cards
+            .get_mut(&card_id)
+            .expect("checked card existence")
+            .attachments
+            .insert(key, field);
+
+        Ok(att_ref)
+    }
+
+    /// Tombstone an attachment on a card so CRDT merges propagate deletion, then GC blobs.
+    pub fn remove_attachment(&mut self, card_id: Uuid, attachment_key: &str) -> bool {
+        let Some(card) = self.cards.get_mut(&card_id) else {
+            return false;
+        };
+        let Some(att) = card.attachments.get_mut(attachment_key) else {
+            return false;
+        };
+        if att.value.blake3_hex.is_empty() {
+            return false;
+        }
+        let tombstone = AttachmentRef {
+            blake3_hex: String::new(),
+            filename: String::new(),
+            size: 0,
+        };
+        att.set(tombstone, self.device_id, &self.device_name, 0);
+        self.gc_blobs();
+        true
+    }
+
+    /// Remove blobs no longer referenced by any active attachment on any card (including trash).
     pub fn gc_blobs(&mut self) {
         let mut referenced = std::collections::BTreeSet::new();
         for card in self.cards.values() {
             for att in card.attachments.values() {
-                referenced.insert(att.value.blake3_hex.clone());
-                for rev in &att.history {
-                    referenced.insert(rev.value.blake3_hex.clone());
+                if !att.value.blake3_hex.is_empty() {
+                    referenced.insert(att.value.blake3_hex.clone());
                 }
             }
         }

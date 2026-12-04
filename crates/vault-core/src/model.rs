@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::error::{Result, VaultError};
+use crate::pairing::RecoverySlot;
+use crate::totp::TotpConfig;
 
 /// Maximum allowed size of a single attachment in bytes (strictly less than 1 MiB).
 pub const MAX_ATTACHMENT_BYTES: usize = 1024 * 1024;
@@ -174,6 +176,32 @@ fn default_empty_lww_string() -> LwwField<String> {
     LwwField::new(String::new(), Hlc::new(0, 0, Uuid::nil()), "")
 }
 
+fn default_none_lww_totp() -> LwwField<Option<TotpConfig>> {
+    LwwField::new(None, Hlc::new(0, 0, Uuid::nil()), "")
+}
+
+fn default_empty_lww_passkeys() -> LwwField<Vec<PasskeyCredential>> {
+    LwwField::new(Vec::new(), Hlc::new(0, 0, Uuid::nil()), "")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PasskeyCredential {
+    pub rp_id: String,
+    #[serde(default)]
+    pub rp_name: String,
+    pub credential_id: Vec<u8>,
+    #[serde(default)]
+    pub user_handle: Vec<u8>,
+    #[serde(default)]
+    pub user_name: String,
+    #[serde(default)]
+    pub private_key_pkcs8: Vec<u8>,
+    #[serde(default)]
+    pub sign_count: u32,
+    #[serde(default)]
+    pub created_at_ms: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Card {
     pub id: Uuid,
@@ -194,6 +222,10 @@ pub struct Card {
     pub custom_fields: BTreeMap<String, LwwField<CustomFieldValue>>,
     #[serde(default)]
     pub attachments: BTreeMap<String, LwwField<AttachmentRef>>,
+    #[serde(default = "default_none_lww_totp")]
+    pub totp: LwwField<Option<TotpConfig>>,
+    #[serde(default = "default_empty_lww_passkeys")]
+    pub passkeys: LwwField<Vec<PasskeyCredential>>,
     pub created_at_ms: u64,
     #[serde(default)]
     pub deleted: Option<Hlc>,
@@ -231,6 +263,8 @@ impl Card {
             icon_color: LwwField::new(String::new(), hlc, device_name),
             custom_fields: BTreeMap::new(),
             attachments: BTreeMap::new(),
+            totp: default_none_lww_totp(),
+            passkeys: default_empty_lww_passkeys(),
             created_at_ms,
             deleted: None,
         }
@@ -250,7 +284,9 @@ impl Card {
             .max(self.folder.hlc)
             .max(self.tags.hlc)
             .max(self.favorite.hlc)
-            .max(self.icon_color.hlc);
+            .max(self.icon_color.hlc)
+            .max(self.totp.hlc)
+            .max(self.passkeys.hlc);
         for f in self.custom_fields.values() {
             max_hlc = max_hlc.max(f.hlc);
         }
@@ -317,6 +353,8 @@ impl Card {
             && self.custom_fields.iter().all(|(k, v)| {
                 k.trim().is_empty() && v.value.value.trim().is_empty()
             })
+            && self.totp.value.is_none()
+            && self.passkeys.value.is_empty()
             && self.active_attachments().next().is_none()
     }
 }
@@ -326,6 +364,10 @@ pub struct DeviceIdentity {
     pub device_id: Uuid,
     pub device_name: String,
     pub ed25519_pubkey: [u8; 32],
+    #[serde(default)]
+    pub ml_dsa_pubkey: Vec<u8>,
+    #[serde(default)]
+    pub pq_kem_pubkey: Vec<u8>,
     pub first_seen_ms: u64,
 }
 
@@ -334,8 +376,12 @@ pub struct SnapshotSignature {
     pub signer_device_id: Uuid,
     pub signer_name: String,
     pub signer_pubkey: [u8; 32],
+    #[serde(default)]
+    pub signer_pq_pubkey: Vec<u8>,
     pub signed_at_ms: u64,
     pub signature: Vec<u8>,
+    #[serde(default)]
+    pub pq_signature: Vec<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -356,7 +402,10 @@ pub struct Vault {
     pub device_name: String,
     /// 32-byte Ed25519 signing seed for this vault/device.
     pub signing_seed: [u8; 32],
-    /// Trusted Ed25519 device public keys seen in this vault or merged into it.
+    /// 32-byte FIPS 204 ML-DSA-65 signing seed for this vault/device.
+    #[serde(default)]
+    pub pq_signing_seed: [u8; 32],
+    /// Trusted hybrid device public keys seen in this vault or merged into it.
     #[serde(default)]
     pub trusted_devices: BTreeMap<Uuid, DeviceIdentity>,
     #[serde(default)]
@@ -367,25 +416,34 @@ pub struct Vault {
     /// Content-addressed attachment blobs keyed by BLAKE3 hex digest.
     #[serde(default)]
     pub blobs: BTreeMap<String, Vec<u8>>,
-    /// Ed25519 signature over the canonical CBOR of the vault content.
+    /// Hybrid X25519 + ML-KEM-768 recovery slots.
+    #[serde(default)]
+    pub recovery_slots: Vec<RecoverySlot>,
+    /// Hybrid Ed25519 + ML-DSA-65 signature over the canonical CBOR of the vault content.
     #[serde(default)]
     pub snapshot_signature: Option<SnapshotSignature>,
-    /// Optional encrypted sync metadata (never included in plaintext header or Ed25519 signing).
+    /// Optional encrypted sync metadata (never included in plaintext header or signing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sync_config: Option<EmbeddedSyncConfig>,
 }
 
 impl Vault {
-    pub const CURRENT_FORMAT_VERSION: u32 = 1;
+    pub const V1_FORMAT_VERSION: u32 = 1;
+    pub const CURRENT_FORMAT_VERSION: u32 = 2;
 
     pub fn new(vault_name: impl Into<String>, device_name: impl Into<String>) -> Self {
+        use fips204::ml_dsa_65;
+        use fips204::traits::{KeyGen, SerDes};
         use rand::RngCore;
         let device_id = Uuid::new_v4();
         let device_name = device_name.into();
         let mut signing_seed = [0u8; 32];
+        let mut pq_signing_seed = [0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut signing_seed);
+        rand::rngs::OsRng.fill_bytes(&mut pq_signing_seed);
         let signing_key = ed25519_dalek::SigningKey::from_bytes(&signing_seed);
         let pubkey = signing_key.verifying_key().to_bytes();
+        let (ml_pk, _) = ml_dsa_65::KG::keygen_from_seed(&pq_signing_seed);
 
         let hlc = Hlc::now(device_id);
         let mut trusted_devices = BTreeMap::new();
@@ -395,6 +453,8 @@ impl Vault {
                 device_id,
                 device_name: device_name.clone(),
                 ed25519_pubkey: pubkey,
+                ml_dsa_pubkey: ml_pk.into_bytes().to_vec(),
+                pq_kem_pubkey: Vec::new(),
                 first_seen_ms: hlc.unix_ms,
             },
         );
@@ -405,10 +465,12 @@ impl Vault {
             device_id,
             device_name,
             signing_seed,
+            pq_signing_seed,
             trusted_devices,
             cards: BTreeMap::new(),
             purged_cards: BTreeMap::new(),
             blobs: BTreeMap::new(),
+            recovery_slots: Vec::new(),
             snapshot_signature: None,
             sync_config: None,
         }

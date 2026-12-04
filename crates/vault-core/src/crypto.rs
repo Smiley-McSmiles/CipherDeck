@@ -7,6 +7,8 @@ use aes_gcm::{Aes256Gcm, Nonce as AesNonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
+use fips204::ml_dsa_65;
+use fips204::traits::{KeyGen as MlDsaKeyGen, SerDes as MlDsaSerDes, Signer as MlDsaSigner, Verifier as MlDsaVerifier};
 use hkdf::Hkdf;
 use rand::rngs::OsRng;
 use rand::RngCore;
@@ -18,10 +20,15 @@ use crate::error::{Result, VaultError};
 use crate::model::{now_unix_ms, SnapshotSignature, Vault};
 
 pub const FILE_MAGIC: [u8; 8] = *b"CDECK\x00\x01\x00";
+pub const FILE_MAGIC_V2: [u8; 8] = *b"CDECK\x00\x02\x00";
 pub const LEGACY_FILE_MAGIC: [u8; 8] = *b"WSAFE\x00\x01\x00";
 pub const HEADER_LEN: usize = 96;
+pub const HEADER_LEN_V2: usize = 128;
 pub const PADDING_BUCKET: usize = 4096;
 pub const FLAG_KEYFILE_USED: u32 = 1 << 0;
+pub const FLAG_PQ_HYBRID: u32 = 1 << 1;
+pub const FLAG_RECOVERY_WRAPPED: u32 = 1 << 2;
+const ML_DSA_CONTEXT: &[u8] = b"cipherdeck-v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KdfParams {
@@ -125,9 +132,10 @@ pub enum SignatureVerification {
 struct DerivedKeys {
     aes_key: Zeroizing<[u8; 32]>,
     chacha_key: Zeroizing<[u8; 32]>,
+    commit_key: Zeroizing<[u8; 32]>,
 }
 
-fn derive_keys(
+fn derive_keys_v1(
     creds: &Credentials,
     salt: &[u8; 32],
     kdf: KdfParams,
@@ -170,12 +178,63 @@ fn derive_keys(
     Ok(DerivedKeys {
         aes_key,
         chacha_key,
+        commit_key: Zeroizing::new([0u8; 32]),
     })
 }
 
-/// Canonical view of the vault for Ed25519 signing (excludes `snapshot_signature`).
+fn derive_keys_v2(
+    creds: &Credentials,
+    salt: &[u8; 32],
+    kdf: KdfParams,
+) -> Result<DerivedKeys> {
+    if creds.password.is_empty() && creds.keyfile_bytes.is_none() {
+        return Err(VaultError::Validation(
+            "password or keyfile is required".into(),
+        ));
+    }
+    kdf.validate()?;
+
+    let params = Params::new(kdf.m_cost_kib, kdf.t_cost, kdf.p_cost, Some(64))
+        .map_err(|e| VaultError::Crypto(format!("invalid Argon2id params: {e}")))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+
+    let mut argon_out = Zeroizing::new([0u8; 64]);
+    argon2
+        .hash_password_into(creds.password.as_bytes(), salt, argon_out.as_mut())
+        .map_err(|e| VaultError::Crypto(format!("Argon2id failure: {e}")))?;
+
+    let mut kf_digest = Zeroizing::new([0u8; 64]);
+    let hkdf_salt: Option<&[u8]> = if let Some(kf) = &creds.keyfile_bytes {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(kf.as_slice());
+        hasher.finalize_xof().fill(kf_digest.as_mut());
+        Some(kf_digest.as_slice())
+    } else {
+        None
+    };
+
+    let hk = Hkdf::<Sha512>::new(hkdf_salt, argon_out.as_slice());
+    let mut okm = Zeroizing::new([0u8; 96]);
+    hk.expand(b"cdeck-v2-pq-aes256gcm-xchacha20poly1305", okm.as_mut())
+        .map_err(|e| VaultError::Crypto(format!("HKDF expansion failed: {e}")))?;
+
+    let mut aes_key = Zeroizing::new([0u8; 32]);
+    let mut chacha_key = Zeroizing::new([0u8; 32]);
+    let mut commit_key = Zeroizing::new([0u8; 32]);
+    aes_key.copy_from_slice(&okm[0..32]);
+    chacha_key.copy_from_slice(&okm[32..64]);
+    commit_key.copy_from_slice(&okm[64..96]);
+
+    Ok(DerivedKeys {
+        aes_key,
+        chacha_key,
+        commit_key,
+    })
+}
+
+/// Canonical view of the vault for hybrid Ed25519 + ML-DSA-65 signing (excludes `snapshot_signature`).
 #[derive(Serialize)]
-struct VaultSignable<'a> {
+struct VaultSignableV1<'a> {
     format_version: u32,
     vault_name: &'a crate::model::LwwField<String>,
     device_id: &'a uuid::Uuid,
@@ -185,40 +244,89 @@ struct VaultSignable<'a> {
     blobs: &'a std::collections::BTreeMap<String, Vec<u8>>,
 }
 
-fn canonical_vault_bytes(vault: &Vault) -> Result<Vec<u8>> {
-    let view = VaultSignable {
-        format_version: vault.format_version,
-        vault_name: &vault.vault_name,
-        device_id: &vault.device_id,
-        device_name: &vault.device_name,
-        trusted_devices: &vault.trusted_devices,
-        cards: &vault.cards,
-        blobs: &vault.blobs,
-    };
+#[derive(Serialize)]
+struct VaultSignableV2<'a> {
+    format_version: u32,
+    vault_name: &'a crate::model::LwwField<String>,
+    device_id: &'a uuid::Uuid,
+    device_name: &'a str,
+    trusted_devices: &'a std::collections::BTreeMap<uuid::Uuid, crate::model::DeviceIdentity>,
+    cards: &'a std::collections::BTreeMap<uuid::Uuid, crate::model::Card>,
+    purged_cards: &'a std::collections::BTreeMap<uuid::Uuid, crate::model::Hlc>,
+    blobs: &'a std::collections::BTreeMap<String, Vec<u8>>,
+    recovery_slots: &'a [crate::pairing::RecoverySlot],
+}
+
+fn canonical_vault_bytes(vault: &Vault, v2: bool) -> Result<Vec<u8>> {
     let mut buf = Vec::new();
-    ciborium::into_writer(&view, &mut buf)
-        .map_err(|e| VaultError::Serialization(e.to_string()))?;
+    if v2 {
+        let view = VaultSignableV2 {
+            format_version: vault.format_version,
+            vault_name: &vault.vault_name,
+            device_id: &vault.device_id,
+            device_name: &vault.device_name,
+            trusted_devices: &vault.trusted_devices,
+            cards: &vault.cards,
+            purged_cards: &vault.purged_cards,
+            blobs: &vault.blobs,
+            recovery_slots: &vault.recovery_slots,
+        };
+        ciborium::into_writer(&view, &mut buf)
+            .map_err(|e| VaultError::Serialization(e.to_string()))?;
+    } else {
+        let view = VaultSignableV1 {
+            format_version: vault.format_version,
+            vault_name: &vault.vault_name,
+            device_id: &vault.device_id,
+            device_name: &vault.device_name,
+            trusted_devices: &vault.trusted_devices,
+            cards: &vault.cards,
+            blobs: &vault.blobs,
+        };
+        ciborium::into_writer(&view, &mut buf)
+            .map_err(|e| VaultError::Serialization(e.to_string()))?;
+    }
     Ok(buf)
 }
 
-/// Sign the vault's current state using its Ed25519 signing key.
+/// Sign the vault's current state using hybrid Ed25519 + ML-DSA-65 (FIPS 204).
 pub fn sign_vault(vault: &mut Vault) -> Result<()> {
+    vault.format_version = Vault::CURRENT_FORMAT_VERSION;
+    if vault.pq_signing_seed == [0u8; 32] {
+        OsRng.fill_bytes(&mut vault.pq_signing_seed);
+    }
+
     let signing_key = SigningKey::from_bytes(&vault.signing_seed);
     let verifying_key = signing_key.verifying_key();
-    let payload = canonical_vault_bytes(vault)?;
+    let (ml_pk, ml_sk) = ml_dsa_65::KG::keygen_from_seed(&vault.pq_signing_seed);
+    let ml_pk_bytes = ml_pk.into_bytes().to_vec();
+
+    // Ensure local device entry in trusted_devices carries our ML-DSA-65 pubkey
+    if let Some(dev) = vault.trusted_devices.get_mut(&vault.device_id) {
+        if dev.ml_dsa_pubkey.is_empty() {
+            dev.ml_dsa_pubkey = ml_pk_bytes.clone();
+        }
+    }
+
+    let payload = canonical_vault_bytes(vault, true)?;
     let sig = signing_key.sign(&payload);
+    let pq_sig = ml_sk
+        .try_sign(&payload, ML_DSA_CONTEXT)
+        .map_err(|_| VaultError::Crypto("ML-DSA-65 signing failed".into()))?;
 
     vault.snapshot_signature = Some(SnapshotSignature {
         signer_device_id: vault.device_id,
         signer_name: vault.device_name.clone(),
         signer_pubkey: verifying_key.to_bytes(),
+        signer_pq_pubkey: ml_pk_bytes,
         signed_at_ms: now_unix_ms(),
         signature: sig.to_bytes().to_vec(),
+        pq_signature: pq_sig.to_vec(),
     });
     Ok(())
 }
 
-/// Verify the Ed25519 signature on a decrypted vault.
+/// Verify the hybrid Ed25519 + ML-DSA-65 (or legacy v1 Ed25519) signature on a decrypted vault.
 pub fn verify_vault_signature(vault: &Vault) -> SignatureVerification {
     let Some(snap) = &vault.snapshot_signature else {
         return SignatureVerification::Unsigned;
@@ -229,15 +337,41 @@ pub fn verify_vault_signature(vault: &Vault) -> SignatureVerification {
     let Ok(sig) = Signature::from_slice(&snap.signature) else {
         return SignatureVerification::InvalidSignature;
     };
-    let Ok(payload) = canonical_vault_bytes(vault) else {
+
+    let is_hybrid = !snap.pq_signature.is_empty() && !snap.signer_pq_pubkey.is_empty();
+    let Ok(payload) = canonical_vault_bytes(vault, is_hybrid) else {
         return SignatureVerification::InvalidSignature;
     };
     if verifying_key.verify(&payload, &sig).is_err() {
         return SignatureVerification::InvalidSignature;
     }
+
+    if is_hybrid {
+        let Ok(pk_arr): std::result::Result<[u8; ml_dsa_65::PK_LEN], _> =
+            snap.signer_pq_pubkey.as_slice().try_into()
+        else {
+            return SignatureVerification::InvalidSignature;
+        };
+        let Ok(ml_pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
+            return SignatureVerification::InvalidSignature;
+        };
+        let Ok(sig_arr): std::result::Result<[u8; ml_dsa_65::SIG_LEN], _> =
+            snap.pq_signature.as_slice().try_into()
+        else {
+            return SignatureVerification::InvalidSignature;
+        };
+        if !ml_pk.verify(&payload, &sig_arr, ML_DSA_CONTEXT) {
+            return SignatureVerification::InvalidSignature;
+        }
+    }
+
     match vault.trusted_devices.get(&snap.signer_device_id) {
         Some(dev) if dev.ed25519_pubkey == snap.signer_pubkey => {
-            SignatureVerification::VerifiedTrusted
+            if is_hybrid && !dev.ml_dsa_pubkey.is_empty() && dev.ml_dsa_pubkey != snap.signer_pq_pubkey {
+                SignatureVerification::InvalidSignature
+            } else {
+                SignatureVerification::VerifiedTrusted
+            }
         }
         _ => SignatureVerification::VerifiedUnknownDevice,
     }
@@ -272,17 +406,28 @@ pub struct VaultHeaderInfo {
     pub version: u32,
     pub kdf: KdfParams,
     pub keyfile_used: bool,
+    pub pq_hybrid: bool,
 }
 
 pub fn peek_header(bytes: &[u8]) -> Result<VaultHeaderInfo> {
     if bytes.len() < HEADER_LEN {
         return Err(VaultError::InvalidFormat("file too short for header".into()));
     }
-    if bytes[0..8] != FILE_MAGIC && bytes[0..8] != LEGACY_FILE_MAGIC {
+    let magic = &bytes[0..8];
+    let is_v2 = magic == FILE_MAGIC_V2;
+    let is_v1 = magic == FILE_MAGIC || magic == LEGACY_FILE_MAGIC;
+    if !is_v2 && !is_v1 {
         return Err(VaultError::InvalidFormat("not a .cdeck vault file".into()));
     }
     let version = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-    if version != Vault::CURRENT_FORMAT_VERSION {
+    if is_v2 {
+        if version != Vault::CURRENT_FORMAT_VERSION {
+            return Err(VaultError::UnsupportedVersion(version));
+        }
+        if bytes.len() < HEADER_LEN_V2 {
+            return Err(VaultError::InvalidFormat("file too short for v2 header".into()));
+        }
+    } else if version != Vault::V1_FORMAT_VERSION {
         return Err(VaultError::UnsupportedVersion(version));
     }
     let m_cost_kib = u32::from_le_bytes(bytes[12..16].try_into().unwrap());
@@ -299,10 +444,11 @@ pub fn peek_header(bytes: &[u8]) -> Result<VaultHeaderInfo> {
         version,
         kdf,
         keyfile_used: (flags & FLAG_KEYFILE_USED) != 0,
+        pq_hybrid: is_v2 || (flags & FLAG_PQ_HYBRID) != 0,
     })
 }
 
-/// Sign and encrypt a vault into the `.wsafe` binary format (Argon2id + HKDF + AES-256-GCM + XChaCha20-Poly1305).
+/// Sign (hybrid Ed25519 + ML-DSA-65) and encrypt a vault into the `.cdeck` v2 PQ binary format.
 pub fn encrypt_vault(
     vault: &mut Vault,
     creds: &Credentials,
@@ -327,14 +473,18 @@ pub fn encrypt_vault(
     OsRng.fill_bytes(&mut inner_nonce);
     OsRng.fill_bytes(&mut outer_nonce);
 
-    let flags: u32 = if creds.keyfile_bytes.is_some() {
-        FLAG_KEYFILE_USED
-    } else {
-        0
-    };
+    let mut flags: u32 = FLAG_PQ_HYBRID;
+    if creds.keyfile_bytes.is_some() {
+        flags |= FLAG_KEYFILE_USED;
+    }
+    if !vault.recovery_slots.is_empty() {
+        flags |= FLAG_RECOVERY_WRAPPED;
+    }
 
-    let mut header = [0u8; HEADER_LEN];
-    header[0..8].copy_from_slice(&FILE_MAGIC);
+    let keys = derive_keys_v2(creds, &salt, kdf)?;
+
+    let mut header = [0u8; HEADER_LEN_V2];
+    header[0..8].copy_from_slice(&FILE_MAGIC_V2);
     header[8..12].copy_from_slice(&Vault::CURRENT_FORMAT_VERSION.to_le_bytes());
     header[12..16].copy_from_slice(&kdf.m_cost_kib.to_le_bytes());
     header[16..20].copy_from_slice(&kdf.t_cost.to_le_bytes());
@@ -343,8 +493,8 @@ pub fn encrypt_vault(
     header[28..60].copy_from_slice(&salt);
     header[60..72].copy_from_slice(&inner_nonce);
     header[72..96].copy_from_slice(&outer_nonce);
-
-    let keys = derive_keys(creds, &salt, kdf)?;
+    let commit_tag = blake3::keyed_hash(&keys.commit_key, &header[0..96]);
+    header[96..128].copy_from_slice(commit_tag.as_bytes());
 
     let aes = Aes256Gcm::new_from_slice(keys.aes_key.as_slice())
         .map_err(|e| VaultError::Crypto(e.to_string()))?;
@@ -372,7 +522,7 @@ pub fn encrypt_vault(
         .map_err(|_| VaultError::Crypto("outer XChaCha20-Poly1305 encryption failed".into()))?;
     inner_ct.zeroize();
 
-    let mut out = Vec::with_capacity(HEADER_LEN + outer_ct.len());
+    let mut out = Vec::with_capacity(HEADER_LEN_V2 + outer_ct.len());
     out.extend_from_slice(&header);
     out.extend_from_slice(&outer_ct);
     Ok(out)
@@ -385,11 +535,16 @@ pub struct DecryptedVault {
     pub signature: SignatureVerification,
 }
 
-/// Decrypt a `.wsafe` vault file and verify its AEAD tags + Ed25519 signature.
+/// Decrypt a `.cdeck` (v1 or v2 PQ) vault file and verify its AEAD tags + signature.
 pub fn decrypt_vault(bytes: &[u8], creds: &Credentials) -> Result<DecryptedVault> {
     let header_info = peek_header(bytes)?;
-    let header = &bytes[0..HEADER_LEN];
-    let outer_ct = &bytes[HEADER_LEN..];
+    let hdr_len = if header_info.version >= 2 {
+        HEADER_LEN_V2
+    } else {
+        HEADER_LEN
+    };
+    let header = &bytes[0..hdr_len];
+    let outer_ct = &bytes[hdr_len..];
 
     let mut salt = [0u8; 32];
     let mut inner_nonce = [0u8; 12];
@@ -398,7 +553,17 @@ pub fn decrypt_vault(bytes: &[u8], creds: &Credentials) -> Result<DecryptedVault
     inner_nonce.copy_from_slice(&header[60..72]);
     outer_nonce.copy_from_slice(&header[72..96]);
 
-    let keys = derive_keys(creds, &salt, header_info.kdf)?;
+    let keys = if header_info.version >= 2 {
+        let k = derive_keys_v2(creds, &salt, header_info.kdf)?;
+        let expected_tag = blake3::keyed_hash(&k.commit_key, &header[0..96]);
+        let actual_tag = blake3::Hash::from_bytes(header[96..128].try_into().unwrap());
+        if expected_tag != actual_tag {
+            return Err(VaultError::AuthenticationFailed);
+        }
+        k
+    } else {
+        derive_keys_v1(creds, &salt, header_info.kdf)?
+    };
 
     let chacha = XChaCha20Poly1305::new_from_slice(keys.chacha_key.as_slice())
         .map_err(|e| VaultError::Crypto(e.to_string()))?;
@@ -442,7 +607,9 @@ pub fn decrypt_vault(bytes: &[u8], creds: &Credentials) -> Result<DecryptedVault
     })
 }
 
-/// Atomically save an encrypted `.wsafe` file with `0600` permissions.
+/// Atomically save an encrypted `.cdeck` v2 file with `0600` permissions.
+/// If an existing `v1` file is being auto-upgraded, writes a `.v1.bak` backup first
+/// and round-trip verifies the new `v2` payload before replacing the live file.
 pub fn save_vault_file(
     path: &Path,
     vault: &mut Vault,
@@ -450,6 +617,24 @@ pub fn save_vault_file(
     kdf: KdfParams,
 ) -> Result<()> {
     let bytes = encrypt_vault(vault, creds, kdf)?;
+    // Round-trip verify before overwriting the live vault file
+    let _ = decrypt_vault(&bytes, creds)?;
+
+    if let Ok(existing) = fs::read(path) {
+        if existing.len() >= 8
+            && (existing[0..8] == FILE_MAGIC || existing[0..8] == LEGACY_FILE_MAGIC)
+        {
+            let bak_path = path.with_extension("cdeck.v1.bak");
+            if !bak_path.exists() {
+                write_bytes_0600_atomic(&bak_path, &existing)?;
+            }
+        }
+    }
+
+    write_bytes_0600_atomic(path, &bytes)
+}
+
+fn write_bytes_0600_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -474,7 +659,7 @@ pub fn save_vault_file(
                 .create_new(true)
                 .mode(0o600)
                 .open(&tmp_path)?;
-            f.write_all(&bytes)?;
+            f.write_all(bytes)?;
             f.sync_all()?;
         }
         #[cfg(not(unix))]
@@ -483,7 +668,7 @@ pub fn save_vault_file(
                 .write(true)
                 .create_new(true)
                 .open(&tmp_path)?;
-            f.write_all(&bytes)?;
+            f.write_all(bytes)?;
             f.sync_all()?;
         }
         fs::rename(&tmp_path, path)?;

@@ -8,7 +8,7 @@ use chrono::{DateTime, Utc};
 use gtk::glib;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use vault_core::crypto::{FILE_MAGIC, HEADER_LEN, LEGACY_FILE_MAGIC};
+use vault_core::crypto::{FILE_MAGIC, FILE_MAGIC_V2, HEADER_LEN, HEADER_LEN_V2, LEGACY_FILE_MAGIC};
 use vault_core::{
     decrypt_vault, encrypt_vault, merge_vaults, verify_vault_signature, Credentials, KdfParams,
     MergeOptions, SignatureVerification, SourceVaultInput, Vault,
@@ -235,6 +235,15 @@ pub fn validate_cdeck_bytes(bytes: &[u8]) -> Result<()> {
         );
     }
     let magic = &bytes[..8];
+    if magic == FILE_MAGIC_V2 {
+        if bytes.len() < HEADER_LEN_V2 {
+            bail!(
+                "Invalid .cdeck v2 vault: file too small ({} bytes, expected >= {HEADER_LEN_V2})",
+                bytes.len()
+            );
+        }
+        return Ok(());
+    }
     if magic != FILE_MAGIC && magic != LEGACY_FILE_MAGIC {
         bail!("Invalid .cdeck vault: unrecognized file header");
     }

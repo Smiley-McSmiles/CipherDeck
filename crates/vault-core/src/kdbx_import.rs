@@ -116,6 +116,8 @@ fn convert_entry(
         icon_color: LwwField::new(String::new(), hlc, device_name),
         custom_fields: std::collections::BTreeMap::new(),
         attachments: std::collections::BTreeMap::new(),
+        totp: LwwField::new(None, hlc, device_name),
+        passkeys: LwwField::new(Vec::new(), hlc, device_name),
         created_at_ms: ctime,
         deleted: None,
     };
@@ -128,6 +130,19 @@ fn convert_entry(
             continue;
         }
         let key_norm = k.trim().to_ascii_lowercase();
+        if key_norm == "otp" {
+            let val_str = match v {
+                keepass::db::Value::Protected(p) => {
+                    String::from_utf8_lossy(p.unsecure()).into_owned()
+                }
+                keepass::db::Value::Unprotected(s) => s.clone(),
+                keepass::db::Value::Bytes(_) => String::new(),
+            };
+            if let Ok(cfg) = crate::totp::parse_otpauth_uri(&val_str) {
+                card.totp = LwwField::new(Some(cfg), hlc, device_name);
+                continue;
+            }
+        }
         if matches!(key_norm.as_str(), "email" | "e-mail" | "e_mail") && card.email.value.is_empty() {
             card.email = LwwField::new(value_as_str(v), hlc, device_name);
             continue;

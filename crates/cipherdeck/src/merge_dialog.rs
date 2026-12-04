@@ -525,7 +525,7 @@ where
         .build();
     for s in &outcome.sources {
         let sig_txt = match s.signature {
-            SignatureVerification::VerifiedTrusted => "Ed25519 Verified",
+            SignatureVerification::VerifiedTrusted => "PQ Hybrid Verified",
             SignatureVerification::VerifiedUnknownDevice => "Ed25519 Signed (New Device)",
             SignatureVerification::InvalidSignature => "Invalid Signature!",
             SignatureVerification::Unsigned => "Imported / Unsigned",

@@ -157,6 +157,12 @@ fn merge_card_fields(
     if target.icon_color.merge_from(&incoming.icon_color, max_history) {
         changed.push("Icon Color".into());
     }
+    if target.totp.merge_from(&incoming.totp, max_history) {
+        changed.push("TOTP".into());
+    }
+    if target.passkeys.merge_from(&incoming.passkeys, max_history) {
+        changed.push("Passkeys".into());
+    }
 
     for (k, inc_field) in &incoming.custom_fields {
         match target.custom_fields.get_mut(k) {
@@ -239,7 +245,20 @@ pub fn merge_vaults(
             merged
                 .trusted_devices
                 .entry(*dev_id)
+                .and_modify(|existing| {
+                    if existing.ml_dsa_pubkey.is_empty() && !dev_info.ml_dsa_pubkey.is_empty() {
+                        existing.ml_dsa_pubkey = dev_info.ml_dsa_pubkey.clone();
+                    }
+                    if existing.pq_kem_pubkey.is_empty() && !dev_info.pq_kem_pubkey.is_empty() {
+                        existing.pq_kem_pubkey = dev_info.pq_kem_pubkey.clone();
+                    }
+                })
                 .or_insert_with(|| dev_info.clone());
+        }
+        for slot in &src.vault.recovery_slots {
+            if !merged.recovery_slots.iter().any(|s| s.slot_id == slot.slot_id) {
+                merged.recovery_slots.push(slot.clone());
+            }
         }
 
         // Merge content-addressed blobs

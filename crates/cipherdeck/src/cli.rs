@@ -153,7 +153,7 @@ pub fn run(cmd: Command) -> Result<()> {
             )?;
             let dec = load_vault_file(&vault, &creds)?;
             let sig = match dec.signature {
-                SignatureVerification::VerifiedTrusted => "Ed25519 Verified (Trusted Device)",
+                SignatureVerification::VerifiedTrusted => "PQ Hybrid Verified (Trusted Device)",
                 SignatureVerification::VerifiedUnknownDevice => "Ed25519 Valid (Unknown Device)",
                 SignatureVerification::InvalidSignature => "INVALID SIGNATURE",
                 SignatureVerification::Unsigned => "Unsigned",

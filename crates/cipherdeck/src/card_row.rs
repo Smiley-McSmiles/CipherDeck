@@ -1335,6 +1335,127 @@ fn build_card_details(
     notes_exp.add_row(&notes_row);
     list.append(&notes_exp);
 
+    // Section C1.5: 2FA / TOTP Authenticator
+    let initial_totp = c.totp.value.clone();
+    let totp_exp = adw::ExpanderRow::builder()
+        .title("Two-Factor Auth (TOTP)")
+        .subtitle(if initial_totp.is_some() {
+            "Configured"
+        } else {
+            "Not configured"
+        })
+        .expanded(initial_totp.is_some())
+        .build();
+
+    let totp_code_box = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+    totp_code_box.set_margin_start(12);
+    totp_code_box.set_margin_end(12);
+    totp_code_box.set_margin_top(6);
+    totp_code_box.set_margin_bottom(4);
+
+    let totp_code_lbl = gtk::Label::new(Some("------"));
+    totp_code_lbl.set_halign(gtk::Align::Start);
+    totp_code_lbl.set_hexpand(true);
+    totp_code_lbl.add_css_class("title-2");
+    totp_code_lbl.add_css_class("monospace");
+    totp_code_box.append(&totp_code_lbl);
+
+    let totp_timer_lbl = gtk::Label::new(Some(""));
+    totp_timer_lbl.add_css_class("dim-label");
+    totp_code_box.append(&totp_timer_lbl);
+
+    let totp_copy_btn = gtk::Button::from_icon_name("edit-copy-symbolic");
+    totp_copy_btn.add_css_class("flat");
+    totp_copy_btn.set_tooltip_text(Some("Copy TOTP code"));
+    totp_code_box.append(&totp_copy_btn);
+
+    let totp_code_row = adw::PreferencesRow::new();
+    totp_code_row.set_activatable(false);
+    totp_code_row.set_child(Some(&totp_code_box));
+    totp_code_row.set_visible(initial_totp.is_some());
+    totp_exp.add_row(&totp_code_row);
+
+    let totp_entry = adw::PasswordEntryRow::builder()
+        .title("Secret (Base32) or otpauth:// URI")
+        .build();
+    if let Some(ref cfg) = initial_totp {
+        totp_entry.set_text(&cfg.secret);
+    }
+    totp_exp.add_row(&totp_entry);
+    list.append(&totp_exp);
+
+    let parse_totp_input = |raw: &str| -> Option<vault_core::TotpConfig> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if trimmed.starts_with("otpauth://") {
+            vault_core::parse_otpauth_uri(trimmed).ok()
+        } else if vault_core::decode_base32(trimmed).is_ok() {
+            Some(vault_core::TotpConfig {
+                secret: trimmed.to_ascii_uppercase(),
+                issuer: String::new(),
+                account: String::new(),
+                algorithm: vault_core::TotpAlgorithm::Sha1,
+                digits: 6,
+                period: 30,
+            })
+        } else {
+            None
+        }
+    };
+
+    let update_totp_display = {
+        let totp_entry = totp_entry.clone();
+        let totp_code_lbl = totp_code_lbl.clone();
+        let totp_timer_lbl = totp_timer_lbl.clone();
+        let totp_code_row = totp_code_row.clone();
+        let totp_exp = totp_exp.clone();
+        move || {
+            let now_secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if let Some(cfg) = parse_totp_input(&totp_entry.text()) {
+                if let Ok(code) = vault_core::generate_totp(&cfg, now_secs) {
+                    totp_code_lbl.set_text(&code.code);
+                    totp_timer_lbl.set_text(&format!("{}s", code.remaining_secs));
+                    totp_code_row.set_visible(true);
+                    totp_exp.set_subtitle("Configured");
+                    return;
+                }
+            }
+            totp_code_lbl.set_text("------");
+            totp_timer_lbl.set_text("");
+            totp_code_row.set_visible(false);
+            totp_exp.set_subtitle("Not configured");
+        }
+    };
+    update_totp_display();
+
+    {
+        let totp_entry_weak = totp_entry.downgrade();
+        let update_fn = update_totp_display.clone();
+        glib::timeout_add_seconds_local(1, move || {
+            if totp_entry_weak.upgrade().is_none() {
+                return glib::ControlFlow::Break;
+            }
+            update_fn();
+            glib::ControlFlow::Continue
+        });
+    }
+
+    {
+        let cb = cb.clone();
+        let totp_code_lbl = totp_code_lbl.clone();
+        totp_copy_btn.connect_clicked(move |_| {
+            let code = totp_code_lbl.text().to_string();
+            if code != "------" && !code.is_empty() {
+                (cb.on_copy_secret)(code, "TOTP code".to_string());
+            }
+        });
+    }
+
     // Section C2: File Attachments (< 1 MB)
     let active_atts: Vec<(String, vault_core::AttachmentRef)> = c
         .active_attachments()
@@ -1499,6 +1620,7 @@ fn build_card_details(
         let tags_row = tags_row.clone();
         let fav_btn = fav_btn.clone();
         let text_view = text_view.clone();
+        let totp_entry = totp_entry.clone();
         let custom_ui_list = custom_ui_list.clone();
         let header_title_lbl = header_title_lbl.clone();
         let header_sub_lbl = header_sub_lbl.clone();
@@ -1565,6 +1687,11 @@ fn build_card_details(
             }
             updated.custom_fields = new_custom;
 
+            let parsed_totp = parse_totp_input(&totp_entry.text());
+            if updated.totp.value != parsed_totp {
+                updated.totp.set(parsed_totp, dev_id, &dev_name, 16);
+            }
+
             header_title_lbl.set_text(&card_title_text(&updated));
             header_sub_lbl.set_text(&card_subtitle_text(&updated));
             *card_rc.borrow_mut() = updated.clone();
@@ -1584,6 +1711,14 @@ fn build_card_details(
     for entry in [&title_row, &user_row, &email_row, &url_row, &folder_row, &tags_row] {
         let f = apply_and_save.clone();
         entry.connect_changed(move |_| f(false));
+    }
+    {
+        let f = apply_and_save.clone();
+        let update_fn = update_totp_display.clone();
+        totp_entry.connect_changed(move |_| {
+            update_fn();
+            f(false);
+        });
     }
     {
         let f = apply_and_save.clone();

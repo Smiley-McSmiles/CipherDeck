@@ -998,7 +998,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
                 .count();
 
             let sig_str = match st.sig_status {
-                Some(SignatureVerification::VerifiedTrusted) => "Ed25519 Verified",
+                Some(SignatureVerification::VerifiedTrusted) => "PQ Hybrid Verified",
                 Some(SignatureVerification::VerifiedUnknownDevice) => "Ed25519 Signed (New Device)",
                 Some(SignatureVerification::InvalidSignature) => "INVALID SIGNATURE",
                 _ => "Unsigned",

@@ -24,8 +24,8 @@ fn cascade_encrypt_decrypt_sign_and_padding() {
     let creds = Credentials::from_password("master-pw-123").with_keyfile(b"keyfile-bytes".to_vec());
     let ct = encrypt_vault(&mut vault, &creds, KdfParams::test_fast()).unwrap();
 
-    // Header (96) + padded_len (multiple of 4096) + AES-GCM tag (16) + XChaCha20-Poly1305 tag (16)
-    let payload_len = ct.len() - vault_core::crypto::HEADER_LEN - 32;
+    // Header v2 (128) + padded_len (multiple of 4096) + AES-GCM tag (16) + XChaCha20-Poly1305 tag (16)
+    let payload_len = ct.len() - vault_core::crypto::HEADER_LEN_V2 - 32;
     assert_eq!(payload_len % vault_core::crypto::PADDING_BUCKET, 0);
 
     let dec = decrypt_vault(&ct, &creds).unwrap();
@@ -128,6 +128,8 @@ fn field_level_crdt_merge_keeps_both_device_edits_and_tombstones() {
         icon_color: LwwField::new(String::new(), t0, "Desktop"),
         custom_fields: BTreeMap::new(),
         attachments: BTreeMap::new(),
+        totp: LwwField::new(None, t0, "Desktop"),
+        passkeys: LwwField::new(Vec::new(), t0, "Desktop"),
         created_at_ms: t0.unix_ms,
         deleted: None,
     };
@@ -300,6 +302,8 @@ fn merge_vaults_respects_purge_tombstone_and_newer_edits() {
         icon_color: LwwField::new(String::new(), hlc, "Desktop"),
         custom_fields: BTreeMap::new(),
         attachments: BTreeMap::new(),
+        totp: LwwField::new(None, hlc, "Desktop"),
+        passkeys: LwwField::new(Vec::new(), hlc, "Desktop"),
         created_at_ms: hlc.unix_ms,
         deleted: None,
     };
@@ -497,5 +501,95 @@ fn merge_vaults_propagates_attachment_additions_and_removals() {
         assert!(!outcome.merged.blobs.contains_key(&att1.blake3_hex));
         assert!(outcome.merged.blobs.contains_key(&att2.blake3_hex));
         assert!(outcome.merged.blobs.contains_key(&att3.blake3_hex));
+    }
+}
+
+#[test]
+fn pq_v2_hybrid_signature_tamper_detection_and_header_check() {
+    let creds = Credentials::from_password("pq-pass-123").with_keyfile(b"kf-bytes".to_vec());
+    let mut vault = Vault::new("PQ Vault", "Workstation");
+    let card = Card::new_login(vault.device_id, &vault.device_name, "Proton");
+    vault.add_card(card);
+
+    let enc = encrypt_vault(&mut vault, &creds, KdfParams::test_fast()).unwrap();
+    assert_eq!(&enc[0..8], vault_core::crypto::FILE_MAGIC_V2.as_slice());
+    let hdr = vault_core::peek_header(&enc).unwrap();
+    assert_eq!(hdr.version, 2);
+    assert!(hdr.pq_hybrid);
+    assert!(hdr.keyfile_used);
+
+    let dec = decrypt_vault(&enc, &creds).unwrap();
+    assert_eq!(dec.signature, SignatureVerification::VerifiedTrusted);
+    assert!(!dec.vault.snapshot_signature.as_ref().unwrap().pq_signature.is_empty());
+
+    // Tampering with the key-commitment tag in header[96..128] must fail authentication
+    let mut tampered = enc.clone();
+    tampered[100] ^= 0xFF;
+    assert!(decrypt_vault(&tampered, &creds).is_err());
+
+    // Tampering with ML-DSA-65 signature inside decrypted vault must yield InvalidSignature
+    let mut sig_tampered = dec.vault.clone();
+    sig_tampered.snapshot_signature.as_mut().unwrap().pq_signature[0] ^= 0x01;
+    assert_eq!(
+        vault_core::verify_vault_signature(&sig_tampered),
+        SignatureVerification::InvalidSignature
+    );
+}
+
+#[test]
+fn totp_rfc6238_and_otpauth_parsing() {
+    let uri = "otpauth://totp/GitHub:alice@example.com?secret=JBSWY3DPEHPK3PXP&issuer=GitHub&algorithm=SHA1&digits=6&period=30";
+    let cfg = vault_core::parse_otpauth_uri(uri).unwrap();
+    assert_eq!(cfg.issuer, "GitHub");
+    assert_eq!(cfg.account, "alice@example.com");
+    assert_eq!(cfg.digits, 6);
+    assert_eq!(cfg.period, 30);
+
+    // Known RFC 6238 vector (secret "12345678901234567890" -> Base32 "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+    let rfc_cfg = vault_core::TotpConfig {
+        secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".into(),
+        issuer: "RFC".into(),
+        account: "test".into(),
+        algorithm: vault_core::TotpAlgorithm::Sha1,
+        digits: 8,
+        period: 30,
+    };
+    let code = vault_core::generate_totp(&rfc_cfg, 59).unwrap();
+    assert_eq!(code.code, "94287082");
+}
+
+#[test]
+fn pq_hybrid_kem_pairing_sas_and_recovery_slot_round_trip() {
+    let alice = vault_core::HybridKemKeypair::generate().unwrap();
+    let (ct, ss_bob) = vault_core::hybrid_encapsulate(&alice.public_key()).unwrap();
+    let ss_alice = vault_core::hybrid_decapsulate(&alice, &ct).unwrap();
+    assert_eq!(ss_bob.as_slice(), ss_alice.as_slice());
+    assert_eq!(vault_core::sas_6_digits(&ss_bob), vault_core::sas_6_digits(&ss_alice));
+
+    // Recovery code formatting, checksum, and slot wrap/unwrap
+    let secret = [0x42u8; 32];
+    let formatted = vault_core::format_recovery_code(&secret);
+    let parsed = vault_core::parse_recovery_code(&formatted).unwrap();
+    assert_eq!(parsed, secret);
+
+    let slot = vault_core::create_recovery_slot(&secret, b"master-key-material", 1_700_000_000_000).unwrap();
+    let unwrapped = vault_core::unwrap_recovery_slot(&parsed, &slot).unwrap();
+    assert_eq!(unwrapped.as_slice(), b"master-key-material");
+}
+
+#[test]
+fn android_rust_pq_v2_cross_platform_interop() {
+    let android_path = std::path::Path::new("/tmp/opencode/android_test.cdeck");
+    if android_path.exists() {
+        let creds = Credentials::from_password("interop-secret");
+        let dec = load_vault_file(android_path, &creds).expect("Rust must decrypt Android PQ v2 vault");
+        assert_eq!(dec.header.version, 2);
+        assert!(dec.header.pq_hybrid);
+        assert_eq!(dec.vault.vault_name.value, "Android Interop");
+        assert_eq!(
+            dec.signature,
+            SignatureVerification::VerifiedTrusted,
+            "Rust fips204 must verify Android BouncyCastle ML-DSA-65 + Ed25519 signature"
+        );
     }
 }

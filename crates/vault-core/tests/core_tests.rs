@@ -139,7 +139,9 @@ fn field_level_crdt_merge_keeps_both_device_edits_and_tombstones() {
     let mut c_desktop = make_base_card(card_id);
     c_desktop.notes_markdown = LwwField::new("Updated markdown from Desktop".into(), t2_notes, "Desktop");
     desktop_vault.cards.insert(card_id, c_desktop);
-    desktop_vault.cards.insert(deleted_id, make_base_card(deleted_id));
+    let mut c_del_desktop = make_base_card(deleted_id);
+    c_del_desktop.title = LwwField::new("Old Service".into(), t0, "Desktop");
+    desktop_vault.cards.insert(deleted_id, c_del_desktop);
 
     // Phone edited password at t1, and deleted deleted_id at t3
     let mut phone_vault = Vault::new("Main", "Phone");
@@ -148,6 +150,7 @@ fn field_level_crdt_merge_keeps_both_device_edits_and_tombstones() {
     phone_vault.cards.insert(card_id, c_phone);
 
     let mut c_del = make_base_card(deleted_id);
+    c_del.title = LwwField::new("Old Service".into(), t0, "Desktop");
     c_del.deleted = Some(t3_del);
     phone_vault.cards.insert(deleted_id, c_del);
 
@@ -312,7 +315,9 @@ fn merge_vaults_respects_purge_tombstone_and_newer_edits() {
     let revived_id = Uuid::new_v4();
 
     let mut vault_a = Vault::new("Main", "A");
-    vault_a.cards.insert(purged_id, make_card(purged_id, t_old));
+    let mut c_purged = make_card(purged_id, t_old);
+    c_purged.title = LwwField::new("Purged Service".into(), t_old, "Desktop");
+    vault_a.cards.insert(purged_id, c_purged);
     vault_a
         .cards
         .insert(revived_id, make_card(revived_id, t_newer_edit));
@@ -592,4 +597,57 @@ fn android_rust_pq_v2_cross_platform_interop() {
             "Rust fips204 must verify Android BouncyCastle ML-DSA-65 + Ed25519 signature"
         );
     }
+}
+
+#[test]
+fn v1_vault_signature_verifies_without_invalid_signature() {
+    use ed25519_dalek::{Signer, SigningKey};
+    let mut vault = Vault::new("V1 Vault", "Desktop");
+    vault.format_version = Vault::V1_FORMAT_VERSION;
+    vault.pq_signing_seed = [0u8; 32];
+    vault.trusted_devices.get_mut(&vault.device_id).unwrap().ml_dsa_pubkey.clear();
+
+    let mut card = Card::new_login(vault.device_id, &vault.device_name, "GitHub");
+    card.totp = LwwField::new(None, Hlc::new(0, 0, Uuid::nil()), "");
+    card.passkeys = LwwField::new(Vec::new(), Hlc::new(0, 0, Uuid::nil()), "");
+    vault.add_card(card);
+
+    // Sign using v1 canonical view (7 fields, Ed25519 only, no PQ fields)
+    #[derive(serde::Serialize)]
+    struct V1Signable<'a> {
+        format_version: u32,
+        vault_name: &'a LwwField<String>,
+        device_id: &'a Uuid,
+        device_name: &'a str,
+        trusted_devices: &'a BTreeMap<Uuid, vault_core::DeviceIdentity>,
+        cards: &'a BTreeMap<Uuid, Card>,
+        blobs: &'a BTreeMap<String, Vec<u8>>,
+    }
+    let view = V1Signable {
+        format_version: 1,
+        vault_name: &vault.vault_name,
+        device_id: &vault.device_id,
+        device_name: &vault.device_name,
+        trusted_devices: &vault.trusted_devices,
+        cards: &vault.cards,
+        blobs: &vault.blobs,
+    };
+    let mut payload = Vec::new();
+    ciborium::into_writer(&view, &mut payload).unwrap();
+    let sk = SigningKey::from_bytes(&vault.signing_seed);
+    let sig = sk.sign(&payload);
+    vault.snapshot_signature = Some(vault_core::SnapshotSignature {
+        signer_device_id: vault.device_id,
+        signer_name: vault.device_name.clone(),
+        signer_pubkey: sk.verifying_key().to_bytes(),
+        signer_pq_pubkey: Vec::new(),
+        signed_at_ms: 1_700_000_000_000,
+        signature: sig.to_bytes().to_vec(),
+        pq_signature: Vec::new(),
+    });
+
+    assert_eq!(
+        vault_core::verify_vault_signature(&vault),
+        SignatureVerification::VerifiedTrusted
+    );
 }

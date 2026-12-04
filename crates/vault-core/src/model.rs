@@ -180,8 +180,22 @@ fn default_none_lww_totp() -> LwwField<Option<TotpConfig>> {
     LwwField::new(None, Hlc::new(0, 0, Uuid::nil()), "")
 }
 
+fn is_default_none_lww_totp(f: &LwwField<Option<TotpConfig>>) -> bool {
+    f.value.is_none()
+        && f.hlc == Hlc::new(0, 0, Uuid::nil())
+        && f.author_device.is_empty()
+        && f.history.is_empty()
+}
+
 fn default_empty_lww_passkeys() -> LwwField<Vec<PasskeyCredential>> {
     LwwField::new(Vec::new(), Hlc::new(0, 0, Uuid::nil()), "")
+}
+
+fn is_default_empty_lww_passkeys(f: &LwwField<Vec<PasskeyCredential>>) -> bool {
+    f.value.is_empty()
+        && f.hlc == Hlc::new(0, 0, Uuid::nil())
+        && f.author_device.is_empty()
+        && f.history.is_empty()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,9 +236,9 @@ pub struct Card {
     pub custom_fields: BTreeMap<String, LwwField<CustomFieldValue>>,
     #[serde(default)]
     pub attachments: BTreeMap<String, LwwField<AttachmentRef>>,
-    #[serde(default = "default_none_lww_totp")]
+    #[serde(default = "default_none_lww_totp", skip_serializing_if = "is_default_none_lww_totp")]
     pub totp: LwwField<Option<TotpConfig>>,
-    #[serde(default = "default_empty_lww_passkeys")]
+    #[serde(default = "default_empty_lww_passkeys", skip_serializing_if = "is_default_empty_lww_passkeys")]
     pub passkeys: LwwField<Vec<PasskeyCredential>>,
     pub created_at_ms: u64,
     #[serde(default)]
@@ -364,9 +378,9 @@ pub struct DeviceIdentity {
     pub device_id: Uuid,
     pub device_name: String,
     pub ed25519_pubkey: [u8; 32],
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ml_dsa_pubkey: Vec<u8>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pq_kem_pubkey: Vec<u8>,
     pub first_seen_ms: u64,
 }

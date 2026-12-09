@@ -22,6 +22,7 @@ sha1 = "0.10"
 sha2 = "0.10"
 thiserror = "2.0"
 uuid = { version = "1.10", features = ["v4", "serde"] }
+web-time = "1.1"
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 zeroize = { version = "1.8", features = ["derive"] }
 zstd = "0.13"

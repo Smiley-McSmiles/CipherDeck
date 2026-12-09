@@ -275,7 +275,7 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
     hb.pack_end(&lock_btn);
 
     let app_menu = gio::Menu::new();
-    app_menu.append(Some("Sync & Backup…"), Some("win.sync-settings"));
+    app_menu.append(Some("Settings & Sync…"), Some("win.sync-settings"));
     let help_sec = gio::Menu::new();
     help_sec.append(Some("Donate"), Some("win.donate"));
     help_sec.append(Some("About CipherDeck"), Some("win.about"));
@@ -2755,6 +2755,50 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         }
     });
 
+    // Auto-lock inactivity timer + activity tracking
+    let last_activity_at = Rc::new(Cell::new(std::time::Instant::now()));
+
+    {
+        let last_activity = last_activity_at.clone();
+        let motion_ctrl = gtk::EventControllerMotion::new();
+        motion_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+        motion_ctrl.connect_motion(move |_, _, _| {
+            last_activity.set(std::time::Instant::now());
+        });
+        win.add_controller(motion_ctrl);
+    }
+    {
+        let last_activity = last_activity_at.clone();
+        let click_ctrl = gtk::GestureClick::new();
+        click_ctrl.set_propagation_phase(gtk::PropagationPhase::Capture);
+        click_ctrl.connect_pressed(move |_, _, _, _| {
+            last_activity.set(std::time::Instant::now());
+        });
+        win.add_controller(click_ctrl);
+    }
+    {
+        let win_weak = win.downgrade();
+        let state_c = state.clone();
+        let sync_cfg_c = sync_cfg.clone();
+        let last_activity = last_activity_at.clone();
+        glib::timeout_add_seconds_local(5, move || {
+            let Some(w) = win_weak.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let has_vault = state_c.borrow().vault.is_some();
+            if !has_vault {
+                last_activity.set(std::time::Instant::now());
+                return glib::ControlFlow::Continue;
+            }
+            let mins = sync_cfg_c.borrow().auto_lock_minutes;
+            if mins > 0 && last_activity.get().elapsed() >= Duration::from_secs(mins as u64 * 60) {
+                last_activity.set(std::time::Instant::now());
+                let _ = gio::prelude::ActionGroupExt::activate_action(&w, "lock-vault", None);
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
     // Type-to-search & selection shortcuts
     let key_ctrl = gtk::EventControllerKey::new();
     key_ctrl.set_propagation_phase(gtk::PropagationPhase::Bubble);
@@ -2768,7 +2812,9 @@ pub fn build_main_window(app: &adw::Application) -> adw::ApplicationWindow {
         let sel_purge_btn = sel_purge_btn.clone();
         let search_toggle = search_toggle.clone();
         let search_entry = search_entry.clone();
+        let last_activity = last_activity_at.clone();
         move |_, keyval, _, modifiers| {
+            last_activity.set(std::time::Instant::now());
             if state.borrow().vault.is_none() {
                 return glib::Propagation::Proceed;
             }

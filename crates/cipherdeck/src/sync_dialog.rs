@@ -9,8 +9,8 @@ use gtk::glib;
 use vault_core::EmbeddedSyncConfig;
 
 use crate::sync::{
-    get_vault_meta, health_check, list_vaults, login, resolve_vault_id, save_sync_config,
-    SyncConfig, SyncMode, VaultMeta,
+    auto_lock_index_to_minutes, auto_lock_minutes_to_index, get_vault_meta, health_check,
+    list_vaults, login, resolve_vault_id, save_sync_config, SyncConfig, SyncMode, VaultMeta,
 };
 
 pub struct SyncDialogCallbacks {
@@ -48,12 +48,34 @@ pub fn present_sync_dialog(
     cb: SyncDialogCallbacks,
 ) {
     let dialog = adw::PreferencesDialog::builder()
-        .title("Sync & Backup")
+        .title("Settings & Sync")
         .content_width(540)
-        .content_height(640)
+        .content_height(660)
         .build();
 
     let page = adw::PreferencesPage::new();
+
+    // Group 0: Security & Auto-Lock
+    let security_group = adw::PreferencesGroup::builder()
+        .title("Security")
+        .build();
+
+    let lock_options = gtk::StringList::new(&[
+        "Never",
+        "1 minute",
+        "5 minutes",
+        "15 minutes",
+        "30 minutes",
+        "1 hour",
+    ]);
+    let auto_lock_row = adw::ComboRow::builder()
+        .title("Auto-Lock Vault")
+        .subtitle("Lock vault and zeroize keys after inactivity")
+        .model(&lock_options)
+        .selected(auto_lock_minutes_to_index(sync_cfg.borrow().auto_lock_minutes))
+        .build();
+    security_group.add(&auto_lock_row);
+    page.add(&security_group);
 
     // Group 1: Server & Account Login
     let conn_group = adw::PreferencesGroup::builder()
@@ -191,6 +213,7 @@ pub fn present_sync_dialog(
         let token_row = token_row.clone();
         let vault_id_row = vault_id_row.clone();
         let mode_row = mode_row.clone();
+        let auto_lock_row = auto_lock_row.clone();
         let on_config_changed = cb.on_config_changed.clone();
         let refresh_status = refresh_status.clone();
         Rc::new(move || {
@@ -201,6 +224,7 @@ pub fn present_sync_dialog(
                 cfg.auth_token = token_row.text().to_string();
                 cfg.vault_id = vault_id_row.text().to_string();
                 cfg.mode = SyncMode::from_index(mode_row.selected());
+                cfg.auto_lock_minutes = auto_lock_index_to_minutes(auto_lock_row.selected());
                 let _ = save_sync_config(&cfg);
             }
             refresh_status();
@@ -225,6 +249,10 @@ pub fn present_sync_dialog(
         move |_| persist_cfg()
     });
     mode_row.connect_selected_notify({
+        let persist_cfg = persist_cfg.clone();
+        move |_| persist_cfg()
+    });
+    auto_lock_row.connect_selected_notify({
         let persist_cfg = persist_cfg.clone();
         move |_| persist_cfg()
     });

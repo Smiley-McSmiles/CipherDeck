@@ -45,7 +45,24 @@ impl SyncMode {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub const AUTO_LOCK_OPTIONS: &[u32] = &[0, 1, 5, 15, 30, 60];
+
+pub fn default_auto_lock_minutes() -> u32 {
+    15
+}
+
+pub fn auto_lock_minutes_to_index(minutes: u32) -> u32 {
+    AUTO_LOCK_OPTIONS
+        .iter()
+        .position(|&m| m == minutes)
+        .unwrap_or(3) as u32
+}
+
+pub fn auto_lock_index_to_minutes(idx: u32) -> u32 {
+    AUTO_LOCK_OPTIONS.get(idx as usize).copied().unwrap_or(15)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SyncConfig {
     pub server_url: String,
@@ -58,6 +75,25 @@ pub struct SyncConfig {
     pub last_sync_sha256: Option<String>,
     pub last_sync_revision: Option<u64>,
     pub last_error: Option<String>,
+    #[serde(default = "default_auto_lock_minutes")]
+    pub auto_lock_minutes: u32,
+}
+
+impl Default for SyncConfig {
+    fn default() -> Self {
+        Self {
+            server_url: String::new(),
+            username: String::new(),
+            auth_token: String::new(),
+            vault_id: String::new(),
+            mode: SyncMode::default(),
+            last_sync_at: None,
+            last_sync_sha256: None,
+            last_sync_revision: None,
+            last_error: None,
+            auto_lock_minutes: default_auto_lock_minutes(),
+        }
+    }
 }
 
 impl SyncConfig {
@@ -731,10 +767,14 @@ mod tests {
             last_sync_sha256: Some("abc123".into()),
             last_sync_revision: Some(4),
             last_error: None,
+            auto_lock_minutes: 5,
         };
         save_sync_config_to(&path, &cfg).unwrap();
         let loaded = load_sync_config_from(&path).unwrap();
         assert_eq!(loaded, cfg);
+        assert_eq!(auto_lock_minutes_to_index(0), 0);
+        assert_eq!(auto_lock_minutes_to_index(5), 2);
+        assert_eq!(auto_lock_index_to_minutes(5), 60);
 
         #[cfg(unix)]
         {
